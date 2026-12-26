@@ -13,9 +13,29 @@ uv run pytest
 
 出力先は `out/` です。
 
+## 評価レイヤー
+
+シフト表を採点し、hard 違反件数・soft スコア・参照一致度の3つを出します。
+
+```bash
+# 参照シフトを自己採点する
+uv run python -m seeft_eval.report out/intermediate_44th_1日目_晴れ.json
+# 生成したシフトを採点する
+uv run python -m seeft_eval.report out/intermediate_44th_1日目_晴れ.json --shift out/shift.json
+```
+
+重みと閾値は `src/seeft_eval/scoring_config.yaml` で変えられます。
+
+## データの扱い
+
 データと出力は実名を含むため、git の管理外（`docs/`、`out/`、`*.local.json`）に置きます。
 希望データが消えている委員をシフト本体から補完するときは、`docs/normalize.local.json` に名前を書きます。
 
+元執行部など、名簿から判定できない休憩免除者も同じファイルに書きます。
+
 ```json
-{ "availability_backfill_names": ["姓 名"] }
+{
+  "availability_backfill_names": ["姓 名"],
+  "rest_exempt_names": ["姓 名"]
+}
 ```

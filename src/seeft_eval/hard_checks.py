@@ -11,8 +11,6 @@
 
 from __future__ import annotations
 
-import argparse
-import json
 from collections import Counter
 from collections.abc import Callable, Iterable
 
@@ -164,23 +162,3 @@ def run_hard_checks(schema: IntermediateSchema, assignments: Iterable[Assignment
         assigned_outside_window=outside,
         assigned_out_of_scope=out_of_scope,
     )
-
-
-def main() -> None:
-    ap = argparse.ArgumentParser(description="参照シフトを自己採点し、hard 違反の件数を出す")
-    ap.add_argument("schema", help="正規化レイヤーが出力した中間スキーマ JSON")
-    args = ap.parse_args()
-    with open(args.schema, encoding="utf-8") as f:
-        schema = IntermediateSchema.model_validate(json.load(f))
-    r = run_hard_checks(schema, schema.assignments)
-    print(f"hard違反: {r.total}件")
-    for type_, n in r.counts.items():
-        print(f"  {type_}: {n}")
-    for type_, reason in r.not_evaluated.items():
-        print(f"  {type_}: 未評価 - {reason}")
-    print(f"参考: 稼働時間外の割り当て {r.assigned_outside_window} / "
-          f"対象外タスクの割り当て {r.assigned_out_of_scope}")
-
-
-if __name__ == "__main__":
-    main()

@@ -8,6 +8,7 @@
 import pytest
 
 from seeft_eval.hard_checks import run_hard_checks
+from seeft_eval.report import evaluate
 from seeft_eval.soft_scores import run_soft_scores
 
 
@@ -37,3 +38,10 @@ def test_reference_soft_baseline(schema):
         "wish": (0.869, 226), "staff_opt": (0.520, 1968), "break": (0.503, 210),
         "warp": (0.470, 547), "handover": (0.690, 242), "load_balance": (0.817, 226),
         "fatigue": (0.681, 226), "break_fairness": (0.606, 210)}
+
+
+def test_reference_matches_itself(schema):
+    r = evaluate(schema, schema.assignments)
+    assert r.fidelity.cell_match == r.fidelity.coverage == 1
+    assert r.fidelity.compared == 8016 - 117  # 対象外タスクのセルを除く
+    assert r.hard.counts == r.reference_hard_counts

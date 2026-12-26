@@ -8,8 +8,6 @@
 
 from __future__ import annotations
 
-import argparse
-import json
 from collections.abc import Callable, Iterable
 from itertools import groupby, pairwise
 
@@ -216,20 +214,3 @@ def run_soft_scores(schema: IntermediateSchema, assignments: Iterable[Assignment
                               satisfaction=satisfaction, points=c.weight * satisfaction, n=n))
     return SoftScoreResult(score=sum(i.points for i in items), items=items,
                            config_hash=config.hash)
-
-
-def main() -> None:
-    ap = argparse.ArgumentParser(description="参照シフトを自己採点し、soft スコアを出す")
-    ap.add_argument("schema", help="正規化レイヤーが出力した中間スキーマ JSON")
-    args = ap.parse_args()
-    with open(args.schema, encoding="utf-8") as f:
-        schema = IntermediateSchema.model_validate(json.load(f))
-    r = run_soft_scores(schema, schema.assignments)
-    print(f"softスコア: {r.score:.1f} / 100 (config {r.config_hash})")
-    for i in r.items:
-        print(f"  {i.constraint_id} {i.type}: {i.points:.1f} / {i.weight:g}"
-              f"  充足度 {i.satisfaction:.3f}  対象 {i.n}")
-
-
-if __name__ == "__main__":
-    main()
