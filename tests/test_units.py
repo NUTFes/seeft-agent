@@ -3,9 +3,9 @@
 import pytest
 
 from seeft_normalize.assignments import build_task_name_index
-from seeft_normalize.availability import normalize_availability
+from seeft_normalize.availability import apply_shift_absences, normalize_availability
 from seeft_normalize.persons import _parse_affiliations, _parse_roles
-from seeft_normalize.schema import Person, Task
+from seeft_normalize.schema import Assignment, Availability, Person, Task
 
 
 def parse(dept=None, remark=None):
@@ -77,3 +77,18 @@ def test_backfill_pads_hour_before_lookup(tmp_path):
     by_slot = {a.slot_id: a.available for a in out}
     assert by_slot["1日目_00"] is False
     assert by_slot["1日目_16"] is True
+
+
+def test_absence_written_only_in_the_shift():
+    def rows(pid, statuses):
+        return [Assignment(person_id=pid, slot_id=str(i), status=s, task_id=None,
+                           raw="露店" if s == "unavailable" else None)
+                for i, s in enumerate(statuses)]
+    shift = rows("出勤", ["break", "unavailable", "unassigned"]) \
+        + rows("不参加", ["unavailable", "unavailable", "unassigned"]) \
+        + rows("空欄", ["unassigned"] * 3)
+    av = [Availability(person_id=p, slot_id=str(i), available=True)
+          for p in ("出勤", "不参加", "空欄") for i in range(3)]
+    assert apply_shift_absences(av, shift) == 4
+    assert [a.available for a in av] == [True, False, True] + [False] * 3 + [True] * 3
+    assert av[1].reason == "シフト本体: 露店" and av[5].reason == "シフト本体: 不参加"

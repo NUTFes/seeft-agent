@@ -1,0 +1,94 @@
+"""LLM が出力する CONSTRAINT の JSON 宣言を検証する。
+
+間違いは1件目で止めずに全部集める。まとめて LLM に返し、直させるため。
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from seeft_normalize.schema import Constraint, Hardness, IntermediateSchema
+
+
+class _Params(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class NoParams(_Params):
+    pass
+
+
+class StaffParams(_Params):
+    task_id: str
+    n: int = Field(ge=0)
+
+
+class LevelFitParams(_Params):
+    task_id: str
+    level: Literal[2, 3]
+    owner_bureau: str
+
+
+# コンパイラが扱える type → params の型
+PARAMS: dict[str, type[_Params]] = {
+    "uniqueness": NoParams,
+    "availability": NoParams,
+    "staff_min": StaffParams,
+    "staff_max": StaffParams,
+    "staff_opt": StaffParams,
+    "level_fit": LevelFitParams,
+}
+HARD_ONLY = {"uniqueness", "availability", "staff_max", "level_fit"}
+SOFT_ONLY = {"staff_opt"}
+
+
+class DeclarationError(ValueError):
+    def __init__(self, errors: list[str]):
+        self.errors = errors
+        super().__init__("制約の宣言に誤りがある:\n" + "\n".join(f"- {e}" for e in errors))
+
+
+def parse_declarations(items: Iterable[dict | Constraint],
+                       schema: IntermediateSchema) -> list[Constraint]:
+    tasks = {t.task_id for t in schema.tasks}
+    bureaus = {p.bureau for p in schema.people}
+    out: list[Constraint] = []
+    errors: list[str] = []
+    seen: set[str] = set()
+    for i, item in enumerate(items, start=1):
+        try:
+            c = item if isinstance(item, Constraint) else Constraint.model_validate(item)
+        except ValidationError as e:
+            errors += _describe(f"{i}件目", e)
+            continue
+        label = f"{i}件目({c.constraint_id})"
+        if c.constraint_id in seen:
+            errors.append(f"{label}: constraint_id が重複している")
+        seen.add(c.constraint_id)
+        if c.type not in PARAMS:
+            errors.append(f"{label}: type「{c.type}」は扱えない。使えるのは {', '.join(PARAMS)}")
+            continue
+        if c.type in HARD_ONLY and c.hardness != Hardness.hard:
+            errors.append(f"{label}: {c.type} は hard で宣言する")
+        if c.type in SOFT_ONLY and c.hardness != Hardness.soft:
+            errors.append(f"{label}: {c.type} は soft で宣言する")
+        try:
+            params = PARAMS[c.type].model_validate(c.params)
+        except ValidationError as e:
+            errors += _describe(label, e)
+            continue
+        if getattr(params, "task_id", None) not in tasks | {None}:
+            errors.append(f"{label}: task_id「{params.task_id}」は対象のタスクにない")
+        if getattr(params, "owner_bureau", None) not in bureaus | {None}:
+            errors.append(f"{label}: owner_bureau「{params.owner_bureau}」は名簿にない")
+        out.append(c)
+    if errors:
+        raise DeclarationError(errors)
+    return out
+
+
+def _describe(label: str, e: ValidationError) -> list[str]:
+    return [f"{label}: {'.'.join(map(str, x['loc'])) or '全体'} - {x['msg']}" for x in e.errors()]

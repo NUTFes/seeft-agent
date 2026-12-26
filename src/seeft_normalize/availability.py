@@ -23,7 +23,7 @@ import re
 
 import pandas as pd
 
-from .schema import Availability
+from .schema import AssignStatus, Availability
 from .slots import TIME_TO_INDEX, N_SLOTS
 
 
@@ -125,6 +125,32 @@ def normalize_availability(
             out.append(Availability(person_id=pid, slot_id=f"{day}_{idx:02d}",
                                     available=avail, reason=reason))
     return out
+
+
+def apply_shift_absences(availability: list[Availability], assignments) -> int:
+    """シフト本体にしか書かれていない不在を availability に反映し、変えたコマ数を返す。
+
+    希望は空欄(出勤可)のまま、シフト本体に「海外逃亡中」「サッカーしにいく」等と
+    書かれている人がいる。組み方ではなく条件なので、方式への入力にも必要になる。
+    1日を通して仕事・休憩・待機がなく不在だけの人は、空欄のコマも含めて不参加とみなす。
+    44th検証データ限定。実運用では希望データに揃っている前提とする。
+    """
+    absent: dict[tuple[str, str], str | None] = {}
+    statuses: dict[str, set[str]] = {}
+    for a in assignments:
+        statuses.setdefault(a.person_id, set()).add(a.status.value)
+        if a.status == AssignStatus.unavailable:
+            absent[a.person_id, a.slot_id] = a.raw
+    away = {pid for pid, s in statuses.items()
+            if "unavailable" in s and s <= {"unavailable", "unassigned"}}
+    changed = 0
+    for v in availability:
+        cell = (v.person_id, v.slot_id)
+        if v.available and (cell in absent or v.person_id in away):
+            v.available = False
+            v.reason = f"シフト本体: {absent.get(cell) or '不参加'}"
+            changed += 1
+    return changed
 
 
 def _backfill_from_shift(name: str, shift_csv: str) -> dict[int, tuple[bool, str | None]]:

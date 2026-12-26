@@ -131,3 +131,7 @@ class IntermediateSchema(BaseModel):
     assignments: list[Assignment] = Field(default_factory=list)
     constraints: list[Constraint] = Field(default_factory=list)
     meta: dict = Field(default_factory=dict)
+
+    def without_reference(self) -> "IntermediateSchema":
+        """参照シフトを除いた、方式A/Bへの入力。答えが見えた状態で解かせないため。"""
+        return self.model_copy(update={"assignments": []})

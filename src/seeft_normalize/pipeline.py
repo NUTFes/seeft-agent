@@ -13,7 +13,7 @@ import os
 import sys
 
 from .assignments import normalize_assignments
-from .availability import normalize_availability
+from .availability import apply_shift_absences, normalize_availability
 from .persons import normalize_persons
 from .schema import IntermediateSchema
 from .slots import build_slots
@@ -76,6 +76,7 @@ def build_schema(data_dir: str, day: str, weather: str = "晴れ") -> Intermedia
         backfill_names=config.get("availability_backfill_names"),
         backfill_shift_csv=shift_csv)
     assignments = normalize_assignments(shift_csv, day, people, tasks, tasks_all)
+    absences = apply_shift_absences(availability, assignments)
     missing = {x.person_id for x in people} - {a.person_id for a in availability}
 
     cap = build_capacity_dict(people)
@@ -95,6 +96,7 @@ def build_schema(data_dir: str, day: str, weather: str = "晴れ") -> Intermedia
                 "assignments": len(assignments),
             },
             "people_without_availability": sorted(missing),
+            "absences_from_shift": absences,
             "fixes": {
                 "staff_invariant_fixed": [
                     {"task": t.name, **t.staff_raw["fixed"]}
