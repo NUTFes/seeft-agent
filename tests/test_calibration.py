@@ -31,8 +31,8 @@ def test_reference_level_breakdown(schema):
 def test_reference_soft_baseline(schema):
     """設定を変えると値も変わる。config_hash で、どの設定の値かを示す。"""
     r = run_soft_scores(schema, schema.assignments)
-    assert r.config_hash == "799587073f01"
-    assert r.score == pytest.approx(66.3, abs=0.05)
+    assert r.config_hash == "3091a4aaa74e"
+    assert r.score == pytest.approx(60.8, abs=0.05)
     assert {i.type: (round(i.satisfaction, 3), i.n) for i in r.items} == {
         "wish": (0.869, 226), "staff_opt": (0.520, 1968), "break": (0.503, 210),
         "warp": (0.470, 547), "handover": (0.690, 242), "load_balance": (0.817, 226),

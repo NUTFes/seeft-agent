@@ -36,12 +36,12 @@ warp:                       # S4(near_places の整備後に H7 へ昇格)
 fatigue:                    # S7
   max_consecutive_slots: 16 # 連続4時間まで(暫定)
 
-weights:                    # 合計100
-  wish: 28                  # S1
-  staff_opt: 20             # S2
-  warp: 12                  # S4
-  break: 10                 # S3
-  handover: 10              # S5
-  break_fairness: 8         # S8
+weights:                    # 合計100。仮の値(SCORING.md §7-5)
+  wish: 10                  # S1
+  staff_opt: 28             # S2
+  warp: 14                  # S4
+  break: 12                 # S3
+  handover: 12              # S5
+  break_fairness: 9         # S8
   load_balance: 7           # S6
-  fatigue: 5                # S7
+  fatigue: 8                # S7
