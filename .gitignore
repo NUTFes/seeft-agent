@@ -207,3 +207,7 @@ marimo/_lsp/
 __marimo__/
 
 docs/*
+
+# 正規化の出力(実名を含む)
+out/
+*.local.json
