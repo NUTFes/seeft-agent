@@ -50,10 +50,20 @@ def _load_local_config(data_dir: str) -> dict:
         return json.load(f)
 
 
+def _mark_rest_exempt(people, names: list[str]) -> None:
+    by_name = {p.name: p for p in people}
+    unknown = [n for n in names if n not in by_name]
+    if unknown:
+        raise ValueError(f"{LOCAL_CONFIG} の rest_exempt_names が名簿にない: {unknown}")
+    for n in names:
+        by_name[n].is_rest_exempt = True
+
+
 def build_schema(data_dir: str, day: str, weather: str = "晴れ") -> IntermediateSchema:
     config = _load_local_config(data_dir)
 
     people = normalize_persons(_sheet_csv(data_dir, "名簿"))
+    _mark_rest_exempt(people, config.get("rest_exempt_names", []))
     tasks_all = normalize_tasks(_sheet_csv(data_dir, "全タスク"), people)
     # PoCスコープ: 当日 × 指定天気のタスクに絞る
     tasks = [t for t in tasks_all

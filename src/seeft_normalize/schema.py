@@ -68,6 +68,7 @@ class Person(BaseModel):
     is_current_lead: bool = False
     is_alumni_lead: bool = False
     is_next_lead: bool = False
+    is_rest_exempt: bool = False  # 名簿から判定できない休憩免除者(元執行部など)。手動で指定
     remark_raw: Optional[str] = None
 
 
@@ -116,7 +117,7 @@ class Constraint(BaseModel):
     constraint_id: str
     type: str
     hardness: Hardness
-    weight: int = 1
+    weight: float = 1
     raw_text: Optional[str] = None
     params: dict = Field(default_factory=dict)
 
