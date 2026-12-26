@@ -96,6 +96,21 @@ uv run python -m seeft_eval.report out/intermediate_44th_1日目_晴れ.json --s
 
 重みと閾値は `src/seeft_eval/scoring_config.yaml` で変えられます。
 
+## シフト表への書き出し
+
+できたシフトを、委員が使っている表の形（1行に1人、15分ごとの72列）にします。
+
+```bash
+uv run python -m seeft_export.table out/intermediate_44th_1日目_晴れ.json out/shift.json \
+  --out out/シフト表.xlsx out/シフト表.csv
+```
+
+- `.xlsx` は見て確認するためのものです。全タスクの「色」の列の色を付け、業務ごとの人数のシートで最低人数に足りないところを赤くします。
+- `.csv` は元の表と同じ列の並びで、スプレッドシートに読み込めます。
+
+不在のセルには、元の表と同じように、希望に書かれた理由がそのまま入ります。配る前に、見せてよい内容か確認してください。
+同じ名前のファイルがあれば、手で直した表を消さないように、上書きせずに止まります。
+
 ## データの扱い
 
 データと出力は実名を含むため、git の管理外（`docs/`、`out/`、`*.local.json`）に置きます。

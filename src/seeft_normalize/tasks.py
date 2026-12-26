@@ -39,6 +39,11 @@ def _level(v) -> int | None:
     return int(m.group(1)) if m else None
 
 
+def _color(v) -> str | None:
+    s = clean(v).lower()
+    return s if re.fullmatch(r"#[0-9a-f]{6}", s) else None
+
+
 def _count(v) -> int | None:
     """「5」「5人」「5名」を数にする。"""
     m = re.fullmatch(r"(\d+)(?:\.0)?\s*[人名]?", clean(v))
@@ -162,6 +167,7 @@ def normalize_tasks(tasks_csv: Path, people, fmt: SourceFormat, issues: Issues) 
             meet_place=text("meet_place"),
             work_place=text("work_place"),
             remark_raw=text("remark"),
+            color=read("color", _color),
         )
         tasks.append(task)
     return tasks

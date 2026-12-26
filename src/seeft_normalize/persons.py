@@ -145,6 +145,7 @@ def normalize_persons(roster_csv: Path, fmt: SourceFormat, issues: Issues) -> li
             name=_norm_name(row["name"]),
             bureau=str(row["bureau"]).strip(),
             affiliations=affiliations,
+            dept_raw=_text(row.get("dept")),
             grade=grade,
             course=_text(row.get("course")),
             is_rookie=(flag(row, "rookie") is True),

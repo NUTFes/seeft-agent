@@ -55,6 +55,7 @@ class Person(BaseModel):
     name: str
     bureau: str
     affiliations: list[str] = Field(default_factory=list)
+    dept_raw: Optional[str] = None  # 名簿の「部門」のまま(役職も含む)。シフト表に書き戻す
     grade: Optional[str] = None
     course: Optional[str] = None
     is_rookie: bool = False
@@ -91,6 +92,7 @@ class Task(BaseModel):
     work_place: Optional[str] = None
     meal_slots: Optional[int] = None  # 食事だけ。1人が使うコマ数(None = 全体の既定)
     remark_raw: Optional[str] = None
+    color: Optional[str] = None  # シフト表での背景色(#RRGGBB)
 
 
 class Slot(BaseModel):
