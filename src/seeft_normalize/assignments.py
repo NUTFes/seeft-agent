@@ -24,6 +24,8 @@ from .slots import N_SLOTS, TIME_TO_INDEX
 # 完全一致で判定する非タスク状態語彙(部分一致だと「休憩所設営」等を誤爆するため)
 _BREAK_EXACT = {"休憩"}
 _STANDBY_EXACT = {"院講待機"}
+# タスクマスタにも同名があるが、セルではタスクではなく状態として扱う語
+STATUS_WORDS = _BREAK_EXACT | _STANDBY_EXACT
 # 明示的な不在を表す既知の語(完全一致)。これ以外のマスタ外セルも unavailable に倒すが、
 # 評価で「申告された不在」と「単なる外部予定」を区別したい場合に参照できる。
 _UNAVAILABLE_EXACT = {"おやすみ", "いない", "不可", "参加不可"}

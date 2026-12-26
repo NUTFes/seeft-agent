@@ -80,7 +80,7 @@ def _parse_role_token(token: str) -> tuple[int | None, str] | None:
 def _parse_affiliations(dept) -> tuple[list[str], list[str]]:
     """部門列を (所属部門, 役職トークン) に分ける。
 
-    affiliations はレベル判定(L2/L3)の集合演算に使うため、役職は含めない。
+    役職は role で持つので、affiliations には含めない。
     """
     affiliations: list[str] = []
     role_tokens: list[str] = []

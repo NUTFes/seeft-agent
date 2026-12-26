@@ -11,18 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from seeft_normalize.pipeline import LOCAL_CONFIG, build_schema
-
-DATA = Path(__file__).resolve().parents[1] / "docs"
-EXPECTED_ROLES = DATA / "expected_roles.local.json"
-
-pytestmark = pytest.mark.skipif(
-    not (DATA / LOCAL_CONFIG).exists(), reason="44th の実データがない")
-
-
-@pytest.fixture(scope="module")
-def schema():
-    return build_schema(str(DATA), "1日目", "晴れ")
+EXPECTED_ROLES = Path(__file__).resolve().parents[1] / "docs" / "expected_roles.local.json"
 
 
 def test_counts(schema):
