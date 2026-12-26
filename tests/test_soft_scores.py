@@ -147,7 +147,7 @@ def test_fatigue_counts_until_a_one_hour_rest(day, expected):
 @pytest.mark.parametrize("day, expected, n", [
     ("PPPP", 1, 1), ("PP", 0.5, 1), ("PQPQ", 0.25, 4),
     ("SS", 1, 1), ("S", 0.5, 1),             # もともと30分の業務は、30分続ければよい
-    ("PPPPMMPPPP", 1, 2),                    # 食事は1人分がもともと短い
+    ("PPPPMMPPPP", 1, 2),                    # 食事は仕事に数えない
     ("PPPPZQQQQ", 1, 2),                     # 対象外のタスクは判定しない
     ("PPbbbbPP", 0.5, 2),                    # 休憩を挟めば別の1回と数える
 ])
@@ -157,6 +157,26 @@ def test_stint(day, expected, n):
         dict(task_id="M", name="朝 食事", start_time="06:00", end_time="12:00")]
     r = item("stint", make_schema(tasks), shift(A=day))
     assert (r.satisfaction, r.n) == (expected, n)
+
+
+def test_meal_is_neither_work_nor_rest():
+    schema = make_schema([dict(task_id="T", start_time="06:00", end_time="18:00", opt_staff=1),
+                          dict(task_id="M", name="昼食(準備日)", start_time="06:00", end_time="18:00",
+                               opt_staff=1)])
+    s = {t: item(t, schema, shift(A="T" * 12 + "MM" + "T" * 12)) for t in SCORERS}
+    assert s["fatigue"].satisfaction == pytest.approx(0.25)   # 30分の食事では、休んだことにならない
+    assert s["staff_opt"].satisfaction == pytest.approx(24 / 48) and s["staff_opt"].n == 48
+    assert s["stint"].n == 2 and s["break"].satisfaction == 0
+    # 食事と空きを合わせて1時間あれば、休みになる
+    assert item("fatigue", schema, shift(A="T" * 12 + "MM.." + "T" * 12)).satisfaction == 1
+    assert item("load_balance", schema, shift(A="TT", B="MM")).n == 1  # 食事だけの人は出勤者でない
+
+
+@pytest.mark.parametrize("name, is_meal", [
+    ("朝 食事 (1日目)", True), ("昼食(準備日)", True), ("夜食", True),
+    ("夜ご飯準備・管理・片付け", False), ("食事配布", False), ("夕食準備(1日目)", False)])
+def test_meal_names(name, is_meal):
+    assert make_schema().is_meal(Task(task_id="T", name=name)) == is_meal
 
 
 def test_gini():

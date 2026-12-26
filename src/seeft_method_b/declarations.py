@@ -34,6 +34,11 @@ class LevelFitParams(_Params):
     owner_bureau: str
 
 
+class MealParams(_Params):
+    task_id: str
+    slots: int = Field(gt=0)  # 1人が使うコマ数
+
+
 # type → params の型。1日を通した人の動きに関わるもの(roster.py が扱う)。採点と同じ型を使う
 ROSTER_PARAMS: dict[str, type[BaseModel]] = {
     "wish": WishParams,
@@ -53,9 +58,10 @@ PARAMS: dict[str, type[BaseModel]] = {
     "staff_max": StaffParams,
     "staff_opt": StaffParams,
     "level_fit": LevelFitParams,
+    "meal": MealParams,
     **ROSTER_PARAMS,
 }
-HARD_ONLY = {"uniqueness", "availability", "staff_max", "level_fit"}
+HARD_ONLY = {"uniqueness", "availability", "staff_max", "level_fit", "meal"}
 SOFT_ONLY = {"staff_opt", *ROSTER_PARAMS}
 
 

@@ -9,11 +9,11 @@ from seeft_eval.context import EvalContext
 from seeft_eval.hard_checks import run_hard_checks
 from seeft_eval.report import evaluate
 from seeft_eval.soft_scores import rest_pattern
-from seeft_method_b.compiler import ALWAYS_ON, COMPILERS, plan_headcount
+from seeft_method_b.compiler import ALWAYS_ON, COMPILERS, CROSS_SLOT, plan_headcount
 from seeft_method_b.declarations import (
     PARAMS, ROSTER_PARAMS, DeclarationError, parse_declarations)
-from seeft_method_b.roster import IDLE, _initial, _Search, summarize_rest
-from seeft_method_b.run import default_declarations, generate_shift
+from seeft_method_b.roster import AWAY, IDLE, _initial, _Search, summarize_rest
+from seeft_method_b.run import default_declarations, generate_shift, shortages_by_meals
 from seeft_normalize.schema import Availability, IntermediateSchema, Person, Task
 from seeft_normalize.slots import build_slots
 from seeft_synth.generate import generate
@@ -39,7 +39,7 @@ def solve(schema, declarations=None):
 
 
 def test_every_declared_type_has_a_compiler():
-    assert PARAMS.keys() == COMPILERS.keys() | ALWAYS_ON | ROSTER_PARAMS.keys()
+    assert PARAMS.keys() == COMPILERS.keys() | ALWAYS_ON | CROSS_SLOT | ROSTER_PARAMS.keys()
 
 
 def test_reaches_target_headcount():
@@ -133,12 +133,14 @@ def test_solves_synthetic_day_without_violation(seed):
 
 
 def test_44th_day1_minimum_shortage(schema):
-    """44th の条件では、最低人数を割るタスク × コマを52より減らせない(証明済みの下限)。"""
+    """44th の条件では、最低人数を割るタスク × コマを54より減らせない(証明済みの下限)。
+
+    食事を入れなければ52。食事を優先するため、8時台に2件増える。"""
     shift, plan = generate_shift(schema, steps=100_000)
     r = evaluate(schema, shift)
-    assert plan.shortages == plan.shortage_bound == 52
-    assert Counter(r.hard.counts) == {"uniqueness": 0, "availability": 0, "staff_min": 52,
-                                      "staff_max": 0, "level_fit": 0}
+    assert plan.shortages == plan.shortage_bound == 54
+    assert Counter(r.hard.counts) == {"uniqueness": 0, "availability": 0, "staff_min": 54,
+                                      "staff_max": 0, "level_fit": 0, "meal": 0}
     assert r.hard.assigned_outside_window == r.hard.assigned_out_of_scope == 0
 
 
@@ -149,9 +151,25 @@ def search_of(schema, steps=0, declarations=None):
     constraints = parse_declarations(declarations or default_declarations(schema), schema)
     ctx = EvalContext(schema, [])
     search = _Search(ctx, constraints, staff_weight=load_config().weights["staff_opt"])
-    search.load(_initial(ctx, plan_headcount(schema, constraints)))
+    plan = plan_headcount(schema, constraints)
+    search.load(_initial(ctx, plan), plan.meals)
     search.run(steps, seed=0)
     return search
+
+
+def assert_matches_a_recount(s):
+    """差分で更新した値が、同じ予定を最初から読み込み直した値と一致する。"""
+    placed, meals = {}, {}
+    for p, row in zip(s.people, s.rows):
+        for sid, v in zip(s.slots, row):
+            if v >= 0:
+                placed[p.person_id, sid] = s.tasks[v].task_id
+            elif v < AWAY:
+                meals[p.person_id, sid] = s.meal_ids[AWAY - 1 - v]
+    fresh = _Search(s.ctx, s.constraints, staff_weight=load_config().weights["staff_opt"])
+    fresh.load(placed, meals)
+    for name in ("rows", "count", "owners", "stay", "near", "spread", "total_load", "rest"):
+        assert getattr(s, name) == getattr(fresh, name), name
 
 
 def day(**hours):
@@ -202,12 +220,7 @@ def test_incremental_values_match_a_recount(seed):
     """差分で更新した値が、最初から数え直した値と一致する。"""
     schema = generate(seed)
     s = search_of(schema, steps=30_000)
-    placed = {(p.person_id, sid): s.tasks[v].task_id for p, row in zip(s.people, s.rows)
-              for sid, v in zip(s.slots, row) if v >= 0}
-    fresh = _Search(s.ctx, s.constraints, staff_weight=load_config().weights["staff_opt"])
-    fresh.load(placed)
-    for name in ("rows", "count", "owners", "stay", "near", "spread", "total_load", "rest"):
-        assert getattr(s, name) == getattr(fresh, name), name
+    assert_matches_a_recount(s)
     # 採点と同じ式の項目は、採点の結果とも一致する
     items = {i.type: i for i in evaluate(schema, s.assignments()).soft.items}
     lost = lambda t: items[t].weight - items[t].points
@@ -250,5 +263,82 @@ def test_rest_summary_counts_people_without_rest():
 def test_44th_day1_rearranged(schema):
     shift, _ = generate_shift(schema, steps=300_000)
     r = evaluate(schema, shift)
-    assert r.hard.counts["staff_min"] == r.hard.total == 52  # 休憩のために最低人数を割らない
+    assert r.hard.counts["staff_min"] == r.hard.total == 54  # 休憩のために最低人数を割らない
     assert r.soft.score > 75
+
+
+# ---- 食事 ----
+
+def meal(**kw):
+    return dict(task_id="M", name="朝 食事 (1日目)", owner_bureau="実行委員", is_cross_bureau=True,
+                min_staff=1, opt_staff=1, max_staff=1, **{"end_time": "07:00", **kw})
+
+
+def meals_of(shift):
+    """人 → 食べているコマの番号"""
+    out = {}
+    for a in shift:
+        if a.task_id == "M":
+            out.setdefault(a.person_id, []).append(SLOTS.index(a.slot_id))
+    return out
+
+
+def test_everyone_eats_once_in_turns():
+    """1名が必要な業務を止めないように、交代で食べる。"""
+    schema = make_schema(meal(), dict(task_id="T", level=3, min_staff=1, end_time="07:00"))
+    shift, plan = generate_shift(schema, steps=3000)
+    ate = meals_of(shift)
+    assert ate.keys() == {"A", "B", "X"}
+    assert all(b - a == 1 for a, b in ate.values())
+    assert run_hard_checks(schema, shift).feasible and plan.shortages == 0
+    assert set(ate["A"]).isdisjoint(ate["B"])
+
+
+def test_meal_comes_before_minimum_staff():
+    """両立しないときは食事を優先し、不足がこれ以上減らないことを証明する。"""
+    schema = make_schema(meal(), dict(task_id="T", level=3, min_staff=2, end_time="07:00"))
+    constraints = default_declarations(schema)
+    shift, plan = generate_shift(schema, steps=3000)
+    hard = run_hard_checks(schema, shift)
+    # 2人が同時に食べれば、止まるのは2コマで済む
+    assert plan.shortages == plan.shortage_bound == hard.total == hard.counts["staff_min"] == 2
+    more, where = shortages_by_meals(schema, constraints, plan)
+    assert more == 2 and len(where) == 1 and where[0].startswith("T(")
+
+
+def test_absent_person_does_not_eat():
+    schema = make_schema(meal(end_time="06:30"), dict(task_id="T", min_staff=1, start_time="07:00",
+                                                      end_time="08:00"), away="A")
+    shift, _ = generate_shift(schema, steps=1000)
+    assert meals_of(shift).keys() == {"B", "X"} and run_hard_checks(schema, shift).feasible
+
+
+def test_meals_in_overlapping_windows_do_not_collide():
+    schema = make_schema(meal(end_time="08:00"),
+                         {**meal(end_time="08:00"), "task_id": "N", "name": "昼食"})
+    shift, plan = generate_shift(schema, steps=3000)
+    eaten = Counter((a.person_id, a.task_id) for a in shift if a.task_id)
+    assert eaten == {(p, t): 2 for p in "ABX" for t in "MN"}
+    assert plan.shortage_bound <= plan.shortages
+
+
+@pytest.mark.parametrize("seed", range(2))
+def test_meals_survive_rearranging(seed):
+    schema = generate(seed)
+    schema.tasks += [Task(**{**meal(), "task_id": t, "name": n, "start_time": a, "end_time": b})
+                     for t, n, a, b in (("M1", "昼食", "12:00", "14:00"),
+                                        ("M2", "夕食", "17:00", "19:00"))]
+    s = search_of(schema, steps=40_000)
+    shift = s.assignments()
+    r = evaluate(schema, shift)
+    assert r.hard.counts["meal"] == r.hard.counts["availability"] == 0
+    eaten = Counter((a.person_id, a.task_id) for a in shift if a.task_id in ("M1", "M2"))
+    assert set(eaten.values()) == {2}
+    assert r.hard.assigned_outside_window == 0
+    # 食事が入っても、差分で更新した値は数え直した値と一致する
+    ctx = EvalContext(schema, shift)
+    for p in s.workers:
+        stretches, breaks = rest_pattern(ctx.day(s.people[p].person_id))
+        assert (s.state[p].longest, s.state[p].blocks * 4) == (max(stretches), sum(breaks))
+        assert s.state[p].load == ctx.day(s.people[p].person_id).count("assigned")
+    assert_matches_a_recount(s)

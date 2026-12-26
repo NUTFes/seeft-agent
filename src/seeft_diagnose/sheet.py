@@ -79,6 +79,7 @@ def _tab_of(t: Task, bureaus: set[str]) -> str:
 def build_rows(schema: IntermediateSchema, findings: list[Finding]) -> dict[str, Tab]:
     """シート名(局) → 質問。行は findings の順(矛盾が先)に並べる。"""
     cap = Capacity.of(schema)
+    tasks = {t.task_id: t for t in schema.tasks}  # cap.tasks には食事が入っていない
     index = {sid: i for i, sid in enumerate(cap.slots)}
     bureaus = {p.bureau for p in schema.people}
     answers = last_answers(schema)
@@ -126,7 +127,7 @@ def build_rows(schema: IntermediateSchema, findings: list[Finding]) -> dict[str,
             for tid in f.task_ids:
                 # 質問票では「レベル」を「入れる人」の欄で答えてもらう
                 facts = [x.replace("レベルが", "入れる人(レベル)が") for x in f.facts]
-                add(cap.tasks[tid], tag + "。".join(facts) + "。" + f.question, f.fields)
+                add(tasks[tid], tag + "。".join(facts) + "。" + f.question, f.fields)
         elif f.kind == "tight":
             add_open(ALL_TAB if f.ask == ALL else f.ask, f.title,
                      tag + "。".join(f.facts) + "。" + f.question)

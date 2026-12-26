@@ -1,10 +1,11 @@
-"""Hard 制約(H1–H7)のチェック。SCORING.md §3.1 準拠。
+"""Hard 制約(H1–H8)のチェック。SCORING.md §3.1 準拠。
 
 違反の数え方
 - H1 在席一意性: 人 × コマ
 - H2 不在尊重:   人 × コマ
 - H3/H4 人数:    タスク × 稼働コマ(開始時刻 <= コマ < 終了時刻)
 - H5 レベル適合: L3 は 人 × コマ、L2 は タスク × コマ
+- H8 食事:       人 × 食事。食事の時間帯の前後まで働いているのに、食事がない
 - H6 キーマン / H7 ワープ: 判定に使うデータが未整備のため評価しない。
   0件と区別できるように not_evaluated で返す
 """
@@ -13,10 +14,12 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Callable, Iterable
+from itertools import groupby
 
 from pydantic import BaseModel
 
-from seeft_normalize.schema import Assignment, Constraint, Hardness, IntermediateSchema
+from seeft_normalize.schema import (
+    AssignStatus, Assignment, Constraint, Hardness, IntermediateSchema)
 
 from .context import EvalContext
 from .violation import Violation
@@ -31,7 +34,7 @@ class HardCheckResult(BaseModel):
     violations: list[Violation]
     counts: dict[str, int]         # type → 違反件数(0件の type も含む)
     not_evaluated: dict[str, str]  # type → 評価しなかった理由
-    # H1–H7 では違反にならないが、多ければシフト表を疑うべき割り当て(人 × コマ)
+    # H1–H8 では違反にならないが、多ければシフト表を疑うべき割り当て(人 × コマ)
     assigned_outside_window: int   # タスクの稼働時間外
     assigned_out_of_scope: int     # 対象(day × weather)にない task_id
 
@@ -100,17 +103,43 @@ def _check_level_fit(c: Constraint, ctx: EvalContext) -> list[Violation]:
     return out
 
 
+def _check_meal(c: Constraint, ctx: EvalContext) -> list[Violation]:
+    """時間帯に n コマ続けて出られない人と、その前に帰るか、後から来る人は対象外。
+
+    時間帯の外で食べた場合も、食事はあったとみなす。
+    """
+    task, n = ctx.tasks[c.params["task_id"]], c.params["slots"]
+    window = ctx.active_slots(task)
+    if len(window) < n:
+        return []
+    order = list(ctx.slots)
+    start, end = order.index(window[0]), order.index(window[-1])
+    out = []
+    for pid in ctx.workers:
+        work = [i for i, s in enumerate(ctx.day(pid)) if s == AssignStatus.assigned]
+        if work[0] > end or work[-1] < start:
+            continue
+        longest = lambda flags: max((len(list(g)) for x, g in groupby(flags) if x), default=0)
+        if longest((pid, sid) not in ctx.unavailable for sid in window) < n:
+            continue
+        if longest(task.task_id in ctx.tasks_by_cell.get((pid, sid), ()) for sid in order) < n:
+            out.append(_violation(c, f"{pid} に{task.name}の時間がない", task_id=task.task_id,
+                                  cells=[(pid, sid) for sid in window]))
+    return out
+
+
 CHECKERS: dict[str, Callable[[Constraint, EvalContext], list[Violation]]] = {
     "uniqueness": _check_uniqueness,
     "availability": _check_availability,
     "staff_min": _check_staff,
     "staff_max": _check_staff,
     "level_fit": _check_level_fit,
+    "meal": _check_meal,
 }
 
 
 def build_hard_constraints(schema: IntermediateSchema) -> list[Constraint]:
-    """タスクマスタから H1–H5 の CONSTRAINT を作る。両方式の採点に同じものを使う。"""
+    """タスクマスタから H1–H5・H8 の CONSTRAINT を作る。両方式の採点に同じものを使う。"""
     def hard(cid: str, type_: str, **params) -> Constraint:
         return Constraint(constraint_id=cid, type=type_, hardness=Hardness.hard, params=params)
 
@@ -118,6 +147,12 @@ def build_hard_constraints(schema: IntermediateSchema) -> list[Constraint]:
     for t in schema.tasks:
         # 「休憩」「院講待機」はマスタにもあるが、セルは break/standby になるので配置人数は常に0
         if t.name in schema.status_words:
+            continue
+        if schema.is_meal(t):
+            # 人数の欄は「1」などの仮の値なので使わない。0名は「この食事はない」という回答
+            if t.max_staff != 0:
+                out.append(hard(f"H8:{t.task_id}", "meal", task_id=t.task_id,
+                                slots=schema.meal_slots))
             continue
         if t.min_staff is not None:
             out.append(hard(f"H3:{t.task_id}", "staff_min", task_id=t.task_id, n=t.min_staff))

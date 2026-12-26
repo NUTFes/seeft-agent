@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from collections import defaultdict
 from collections.abc import Iterable
 from pathlib import Path
 
@@ -42,6 +43,29 @@ def generate_shift(schema: IntermediateSchema,
     return assign_people(schema, plan, constraints, steps), plan
 
 
+def shortages_by_meals(schema: IntermediateSchema, constraints: list[Constraint],
+                       plan: HeadcountPlan, time_limit: float = 5) -> tuple[int, list[str]]:
+    """食事を優先したために増えた不足。(件数, 「時刻 業務名」の一覧) を返す。"""
+    if not plan.meals:
+        return 0, []
+    schema = schema.without_reference()
+    base = plan_headcount(schema, [c for c in constraints if c.type != "meal"], time_limit)
+    need = {c.params["task_id"]: c.params["n"] for c in constraints if c.type == "staff_min"}
+    names = {t.task_id: t.name for t in schema.tasks}
+
+    def short(p: HeadcountPlan, sid: str) -> set[str]:
+        return {tid for (tid, s), row in p.counts.items()
+                if s == sid and sum(row.values()) < need.get(tid, 0)}
+
+    where = defaultdict(list)
+    for s in schema.slots:
+        if plan.short.get(s.slot_id, 0) > base.short.get(s.slot_id, 0):
+            for tid in sorted(short(plan, s.slot_id) - short(base, s.slot_id)):
+                where[names[tid]].append(s.time)
+    return plan.shortages - base.shortages, [
+        f"{name}({'・'.join(times)})" for name, times in where.items()]
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("schema", help="正規化レイヤーが出力した中間スキーマ JSON")
@@ -55,14 +79,20 @@ def main() -> None:
     schema = IntermediateSchema.model_validate_json(Path(args.schema).read_text(encoding="utf-8"))
     declarations = (json.loads(Path(args.declarations).read_text(encoding="utf-8"))
                     if args.declarations else None)
-    shift, plan = generate_shift(schema, declarations, args.time_limit, args.steps)
+    constraints = parse_declarations(
+        default_declarations(schema) if declarations is None else declarations, schema)
+    shift, plan = generate_shift(schema, constraints, args.time_limit, args.steps)
     Path(args.out).write_text(json.dumps(
         {"assignments": [a.model_dump(mode="json") for a in shift]}, ensure_ascii=False),
         encoding="utf-8")
     proof = ("これ以上は減らせない" if plan.shortages == plan.shortage_bound
-             else f"下限は {plan.shortage_bound}、時間切れ")
+             else f"{plan.shortage_bound} より少なくはならない。これが最小かは不明")
     print(f"✓ wrote {args.out}")
     print(f"  最低人数を割るタスク × コマ: {plan.shortages}({proof})")
+    more, where = shortages_by_meals(schema, constraints, plan, args.time_limit)
+    if more:
+        print(f"    うち、食事を優先したために増えた分: {more}")
+        print("    食事の間に人が足りない業務: " + "、".join(where))
     rest = summarize_rest(schema, shift)
     by_bureau = "、".join(f"{b} {n}名" for b, n in rest.overworked.most_common())
     print(f"  休憩を決められた回数取れた人: {rest.targets}名中 {rest.rested}名")

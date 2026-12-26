@@ -40,7 +40,6 @@ fatigue:                    # S7
 
 stint:                      # S9
   min_slots: 4              # 1つの仕事を続ける長さの目安(1時間)。もともと短い業務は、その長さまで
-  exempt_keywords: [食事, 朝食, 昼食, 夕食]  # 1人分がもともと短いので対象外(タスク名の部分一致)
 
 weights:                    # 合計100。仮の値(SCORING.md §7-5)
   wish: 9                   # S1

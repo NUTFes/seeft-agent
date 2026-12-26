@@ -34,6 +34,7 @@ from .fixes import apply_fixes, last_answers, load_fixes
 
 TIGHT_RATIO = 0.9   # 出勤可能な人の9割以上が必要なら「余裕なし」
 TIGHT_SLOTS = 8     # それが2時間以上続くとき
+MEAL_WINDOW = 12    # 食事の時間帯が3時間を超えたら、書き間違いを疑う
 PAST_RATIO = 0.7    # 過去の配置の中央値が、最低人数の7割以下なら聞く
 KINDS = {"contradiction": "矛盾", "missing": "記入漏れ", "tight": "余裕なし",
          "past_gap": "実績との差"}
@@ -144,8 +145,38 @@ def _contradictions(cap: Capacity) -> list[Finding]:
     return out
 
 
-def _missing(schema: IntermediateSchema, cap: Capacity) -> list[Finding]:
+def _meals(schema: IntermediateSchema) -> list[Finding]:
+    """食事の登録。人数の欄は使わず、出勤者全員が取るとみなすので、それでよいかを聞く。"""
+    ctx = EvalContext(schema, [])
+    answers = last_answers(schema)
+    minutes = schema.meal_slots * 15
     out = []
+    for t in schema.tasks:
+        if not schema.is_meal(t) or t.max_staff == 0 or answers.get(t.task_id) == {}:
+            continue
+        n, facts = len(ctx.active_slots(t)), []
+        if not n:
+            facts.append("開始か終了の時刻が空欄か、逆になっている。このままだと、誰にも食事の時間がない")
+        elif n > MEAL_WINDOW:
+            facts.append(f"食事の時間帯が{t.start_time}〜{t.end_time}の{n / 4:g}時間ある。"
+                         "書き間違いではないか。このままだと、この間のいつ食べてもよいとみなす")
+        elif n < 2 * schema.meal_slots:
+            facts.append(f"食事の時間帯が{n * 15}分しかない。交代で食べられないので、"
+                         "その間はほとんどの業務が止まる")
+        if t.task_id not in answers:
+            facts.append(f"人数の欄(最大{'空欄' if t.max_staff is None else f'{t.max_staff}名'})は使わず、"
+                         f"この時間帯に出勤している人全員が、1人{minutes}分ずつ取るとみなす")
+        if facts:
+            out.append(Finding(
+                kind="missing", ask=t.owner_bureau or ALL, title=_label(t), facts=facts,
+                question="これでよければ「今のままでよい」、時間帯が違えば正しい時刻、"
+                         "この食事がなければ「この業務はやらない」と答えてください。",
+                task_ids=[t.task_id], fields=["start_time", "end_time"], size=len(facts)))
+    return out
+
+
+def _missing(schema: IntermediateSchema, cap: Capacity) -> list[Finding]:
+    out = _meals(schema)
     bureaus = {p.bureau for p in schema.people}
     answers = last_answers(schema)
     for t in cap.tasks.values():
@@ -254,7 +285,7 @@ def to_markdown(findings: list[Finding]) -> str:
     lines = ["# ルールの確認票", "",
              " / ".join(f"{KINDS[k]} {n}件" for k, n in count.items() if n) or "問題は見つからなかった"]
     if not count["contradiction"]:
-        lines += ["", "最低人数は、出勤できる人数の範囲ですべて満たせる。"]
+        lines += ["", "食事の時間を考えなければ、最低人数は、出勤できる人数の範囲ですべて満たせる。"]
     by_ask = defaultdict(list)
     for f in findings:
         by_ask[f.ask].append(f)

@@ -61,7 +61,6 @@ class FatigueParams(_Strict):
 
 class StintParams(_Strict):
     min_slots: int = Field(gt=0)
-    exempt_keywords: list[str]
 
 
 class ScoringConfig(_Strict):

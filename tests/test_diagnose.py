@@ -185,3 +185,19 @@ def test_markdown_groups_by_who_to_ask():
 def test_44th_day1(schema):
     f = [x for x in diagnose(schema) if x.kind == "contradiction"]
     assert [(x.ask, len(x.slots)) for x in f] == [("総務局", 36), ("総務局", 1), ("制作局", 2)]
+
+
+@pytest.mark.parametrize("end, word", [
+    ("07:00", None), ("06:30", "30分しかない"), ("18:00", "12時間ある"), ("05:00", "逆になっている")])
+def test_meal_registration_is_confirmed_once(end, word):
+    s = make_schema(dict(task_id="M", name="朝 食事", opt_staff=1, max_staff=1,
+                         end_time=end))
+    f, = diagnose(s)
+    assert f.kind == "missing" and "全員が、1人30分ずつ" in f.facts[-1]
+    assert len(f.facts) == (2 if word else 1) and (not word or word in f.facts[0])
+    kept = apply_fixes(s, [Fix(task_id="M", keep=True, reason="確認")])
+    dropped = apply_fixes(s, [Fix(task_id="M", min_staff=0, opt_staff=0, max_staff=0, reason="なし")])
+    assert diagnose(kept) == diagnose(dropped) == []
+    # 時刻を直した回答の後は、直した時刻におかしな点があるときだけ聞く
+    fixed = apply_fixes(s, [Fix(task_id="M", start_time="06:00", end_time="07:00", reason="訂正")])
+    assert diagnose(fixed) == []

@@ -37,7 +37,8 @@ class Capacity:
         ctx = EvalContext(schema, [])
         slots = list(ctx.slots)
         index = {sid: i for i, sid in enumerate(slots)}
-        tasks = {t.task_id: t for t in schema.tasks if t.name not in schema.status_words}
+        tasks = {t.task_id: t for t in schema.tasks if t.name not in schema.status_words
+                 and not schema.is_meal(t)}
         present = Counter((p.bureau, i) for p in schema.people for sid, i in index.items()
                           if (p.person_id, sid) not in ctx.unavailable)
         bureaus = sorted({p.bureau for p in schema.people}

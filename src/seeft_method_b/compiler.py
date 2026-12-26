@@ -4,11 +4,12 @@
 決まるので、同じ局の人を区別しない。区別すると変数が約100倍になり、最適性を証明できない。
 誰を入れるかは roster.py で決める。
 
-コマをまたぐ制約もないので、コマごとに別のモデルにして解く。速いうえ、1スレッドで
-解けるので、同じ入力なら必ず同じ結果になる(並列に解くと、同点の解のどれが返るか決まらない)。
+コマをまたぐ制約は食事だけなので、食事の時間帯は1つに、ほかはコマごとに別のモデルにして解く。
+速いうえ、1スレッドで解けるので、同じ入力なら必ず同じ結果になる
+(並列に解くと、同点の解のどれが返るか決まらない)。
 コマをまたぐ type(休憩・移動・交代など)は、個人を割り当てる段階(roster.py)で扱う。
 
-解き方はコマごとに3段階。
+解き方は3段階。
 1. 最低人数を割るタスク × コマの数を最小にする
    (hard だが、人が足りない日は守りきれない。守れないときも解を返し、不足を明示する)
 2. 1 の件数を増やさずに、足りない人数の合計を最小にする
@@ -25,6 +26,7 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
+from itertools import islice
 from math import ceil
 
 from ortools.sat.python import cp_model
@@ -40,11 +42,14 @@ _Row = dict[str, cp_model.IntVar]  # 局 → 人数
 
 @dataclass
 class HeadcountPlan:
-    counts: dict[tuple[str, str], dict[str, int]]  # (task_id, slot_id) → 局 → 人数
-    shortages: int        # 最低人数を割ったタスク × コマの数
-    shortage_bound: int   # これより少なくはできないと証明できた数
-    soft_optimal: bool    # 人数の点が最大だと証明できたか
-    seconds: float
+    # (task_id, slot_id) → 局 → 人数
+    counts: dict[tuple[str, str], dict[str, int]] = field(default_factory=dict)
+    meals: dict[tuple[str, str], str] = field(default_factory=dict)  # (人, コマ) → 食事の task_id
+    short: dict[str, int] = field(default_factory=dict)  # コマ → 最低人数を割ったタスクの数
+    shortages: int = 0        # その合計
+    shortage_bound: int = 0   # これより少なくはできないと証明できた数
+    soft_optimal: bool = True  # 人数の点が最大だと証明できたか
+    seconds: float = 0
 
 
 @dataclass
@@ -52,20 +57,22 @@ class _Model:
     """1コマ分のモデル。"""
     slot_id: str
     size: int  # 出勤できる人数の合計
+    cp: cp_model.CpModel
     counts: dict[str, dict[str, cp_model.IntVar]] = field(default_factory=dict)  # タスク → 局
-    cp: cp_model.CpModel = field(default_factory=cp_model.CpModel)
     shortages: list[cp_model.IntVar] = field(default_factory=list)
     missing: list[cp_model.IntVar] = field(default_factory=list)  # 最低人数に足りない人数
     rewards: list = field(default_factory=list)  # soft の点(SCALE 倍の整数)
     has_target: set[str] = field(default_factory=set)  # 適性人数が宣言されたタスク
 
     @classmethod
-    def create(cls, sid: str, tasks: list[str], capacity: Counter[str]) -> _Model:
-        m = cls(sid, sum(capacity.values()))
+    def create(cls, sid: str, tasks: list[str], capacity: Counter[str], cp: cp_model.CpModel,
+               eating: dict[str, list]) -> _Model:
+        """eating は、局 → そのコマに食事中の人数を表す変数(足し合わせる)。"""
+        m = cls(sid, sum(capacity.values()), cp)
         for tid in tasks:
             m.counts[tid] = {b: m.cp.new_int_var(0, n, "") for b, n in sorted(capacity.items())}
         for b, n in capacity.items():
-            m.cp.add(sum(row[b] for row in m.counts.values()) <= n)
+            m.cp.add(sum(row[b] for row in m.counts.values()) + sum(eating.get(b, [])) <= n)
         return m
 
 
@@ -119,73 +126,137 @@ COMPILERS: dict[str, Callable[[Constraint, _Model, _Row], None]] = {
 }
 # 宣言がなくても常に守るので、モデルに加える処理がない type
 ALWAYS_ON = {"uniqueness", "availability"}
+CROSS_SLOT = {"meal"}  # コマをまたぐので、plan_headcount で直接扱う type
 
 
-def _solve(m: _Model, time_limit: float, seed: int, plan: HeadcountPlan) -> None:
-    """1コマを解いて plan に加える。"""
+def _solve(cp: cp_model.CpModel, models: list[_Model], extra: list[cp_model.IntVar],
+           time_limit: float, seed: int, plan: HeadcountPlan) -> tuple[int, dict]:
+    """1つの cp にまとめた数コマ分を解いて plan に加える。(不足の下限, extra の値) を返す。"""
     solver = cp_model.CpSolver()
     solver.parameters.num_workers = 1
     solver.parameters.random_seed = seed
-    solver.parameters.max_time_in_seconds = time_limit
+    # 実時間ではなく計算量で打ち切る。混み具合で結果が変わらないようにするため
+    solver.parameters.max_deterministic_time = time_limit
     # 既定の設定では、44th の2日目・準備日の一部のコマで下限を証明できなかった
     solver.parameters.linearization_level = 2
     solver.parameters.symmetry_level = 0
-    counts = {}
+    variables = [x for m in models for row in m.counts.values() for x in row.values()] + extra
+    values: dict[int, int] = {}
 
     def run() -> int:
-        """解いて、見つかった解を counts に残す。時間切れなら前の段階の解を使い続ける。"""
-        status = solver.solve(m.cp)
+        """解いて、見つかった解を values に残す。時間切れなら前の段階の解を使い続ける。"""
+        status = solver.solve(cp)
         plan.seconds += solver.wall_time
         if status in (cp_model.OPTIMAL, cp_model.FEASIBLE):
-            m.cp.clear_hints()
-            for tid, row in m.counts.items():
-                counts[tid] = {b: solver.value(x) for b, x in row.items()}
-                for x in row.values():
-                    m.cp.add_hint(x, solver.value(x))
-        elif status != cp_model.UNKNOWN or not counts:
-            raise RuntimeError(f"{m.slot_id}: 解が見つからない({solver.status_name(status)})")
+            cp.clear_hints()
+            for x in variables:
+                values[x.index] = solver.value(x)
+                cp.add_hint(x, solver.value(x))
+        elif status != cp_model.UNKNOWN or not values:
+            raise RuntimeError(f"{models[0].slot_id}: 解が見つからない"
+                               f"({solver.status_name(status)})")
         return status
 
-    m.cp.minimize(sum(m.shortages))
+    shortages = [x for m in models for x in m.shortages]
+    cp.minimize(sum(shortages))
     run()
-    shortages = sum(solver.boolean_value(x) for x in m.shortages)
-    plan.shortages += shortages
-    plan.shortage_bound += ceil(solver.best_objective_bound - 1e-6)
-    m.cp.add(sum(m.shortages) <= shortages)
+    for m in models:
+        plan.short[m.slot_id] = sum(solver.boolean_value(x) for x in m.shortages)
+    bound = ceil(solver.best_objective_bound - 1e-6)
+    cp.add(sum(shortages) <= sum(plan.short[m.slot_id] for m in models))
 
-    m.cp.minimize(sum(m.missing))
+    missing = [x for m in models for x in m.missing]
+    cp.minimize(sum(missing))
     if run() != cp_model.UNKNOWN:
-        m.cp.add(sum(m.missing) <= sum(solver.value(x) for x in m.missing))
+        cp.add(sum(missing) <= sum(solver.value(x) for x in missing))
+        for m in models:
+            plan.short[m.slot_id] = sum(solver.boolean_value(x) for x in m.shortages)
 
     # 適性人数の宣言がないタスクには、必要以上に人を置かない
-    extra = sum(x for tid, row in m.counts.items() if tid not in m.has_target
-                for x in row.values())
-    m.cp.maximize(sum(m.rewards) - extra)
-    plan.soft_optimal &= run() == cp_model.OPTIMAL
-    for tid, row in counts.items():
-        plan.counts[tid, m.slot_id] = {b: n for b, n in row.items() if n}
+    extra_staff = sum(x for m in models for tid, row in m.counts.items()
+                      if tid not in m.has_target for x in row.values())
+    cp.maximize(sum(x for m in models for x in m.rewards) - extra_staff)
+    status = run()
+    plan.soft_optimal &= status == cp_model.OPTIMAL
+    if status != cp_model.UNKNOWN:
+        for m in models:
+            plan.short[m.slot_id] = sum(solver.boolean_value(x) for x in m.shortages)
+    for m in models:
+        for tid, row in m.counts.items():
+            plan.counts[tid, m.slot_id] = {b: values[x.index] for b, x in row.items()
+                                           if values[x.index]}
+    return bound, {x.index: values[x.index] for x in extra}
 
 
 def plan_headcount(schema: IntermediateSchema, constraints: Iterable[Constraint],
                    time_limit: float = 5, seed: int = 0) -> HeadcountPlan:
-    """time_limit は1コマ・1段階あたりの秒数。constraints は検証済みのものを渡す。"""
+    """time_limit は1コマ・1段階あたりの計算量の上限(およそ秒)。constraints は検証済みのものを渡す。
+
+    食事がある時間帯は、誰がいつ食べるかと人数配置を1つのモデルで解く。
+    食事は必ず全員に入れ、そのうえで不足が最小になる時刻を選ぶ。
+    """
     ctx = EvalContext(schema, [])
     by_task = defaultdict(list)
+    meals = []
     for c in constraints:
-        if c.type not in ALWAYS_ON | ROSTER_PARAMS.keys():
+        if c.type == "meal":
+            meals.append((ctx.active_slots(ctx.tasks[c.params["task_id"]]), c.params))
+        elif c.type not in ALWAYS_ON | ROSTER_PARAMS.keys():
             by_task[c.params["task_id"]].append(c)
-    # 「休憩」などはタスクではなく状態として扱う
+    # 「休憩」などはタスクではなく状態として扱う。食事は宣言があるときだけ、別に扱う
     active = {t.task_id: set(ctx.active_slots(t)) for t in schema.tasks
-              if t.name not in schema.status_words}
+              if t.name not in schema.status_words and t.task_id not in ctx.meals}
+    plan = HeadcountPlan()
+    bounds: list[tuple[set[str], int]] = []  # (コマ, 不足の下限)
 
-    plan = HeadcountPlan(counts={}, shortages=0, shortage_bound=0, soft_optimal=True, seconds=0)
-    for sid in ctx.slots:
-        capacity = Counter(p.bureau for p in schema.people
-                           if (p.person_id, sid) not in ctx.unavailable)
-        m = _Model.create(sid, [tid for tid, slots in active.items() if sid in slots], capacity)
+    def model(sid: str, cp: cp_model.CpModel, eating: dict[str, list] | None = None) -> _Model:
+        capacity = Counter(p.bureau for p in schema.people if (p.person_id, sid)
+                           not in ctx.unavailable and (p.person_id, sid) not in plan.meals)
+        m = _Model.create(sid, [tid for tid, slots in active.items() if sid in slots],
+                          capacity, cp, eating or {})
         for tid, row in m.counts.items():
             for c in by_task[tid]:
                 COMPILERS[c.type](c, m, row)
-        if m.counts:
-            _solve(m, time_limit, seed, plan)
+        return m
+
+    done: set[str] = set()
+    for window, params in sorted(meals, key=lambda x: x[0]):
+        n, cp = params["slots"], cp_model.CpModel()
+        # 同じ局で、食べ始められる時刻が同じ人は区別しない
+        groups: dict[tuple[str, tuple[int, ...]], list[str]] = defaultdict(list)
+        for pid, p in sorted(ctx.people.items()):
+            free = [(pid, s) not in ctx.unavailable and (pid, s) not in plan.meals for s in window]
+            starts = tuple(i for i in range(len(window) - n + 1) if all(free[i:i + n]))
+            if starts:
+                groups[p.bureau, starts].append(pid)
+        begin = {}  # (グループ, 開始) → 人数
+        eating: list[dict[str, list]] = [defaultdict(list) for _ in window]
+        for key, pids in groups.items():
+            bureau, starts = key
+            for i in starts:
+                begin[key, i] = cp.new_int_var(0, len(pids), "")
+                for k in range(i, i + n):
+                    eating[k][bureau].append(begin[key, i])
+            cp.add(sum(begin[key, i] for i in starts) == len(pids))
+        if not begin:
+            continue
+        models = [model(sid, cp, eat) for sid, eat in zip(window, eating)]
+        bound, chosen = _solve(cp, models, list(begin.values()), time_limit * len(window), seed, plan)
+        # 時間帯が前の食事と重なったら、前に求めた下限はもう使えない
+        bounds = [(s, 0 if s & set(window) else b) for s, b in bounds]
+        bounds.append((set(window), 0 if done & set(window) else bound))
+        done |= set(window)
+        for key, pids in groups.items():
+            queue = iter(pids)
+            for i in key[1]:
+                for pid in islice(queue, chosen[begin[key, i].index]):
+                    plan.meals.update({(pid, s): params["task_id"] for s in window[i:i + n]})
+    for sid in ctx.slots:
+        if sid not in done:
+            cp = cp_model.CpModel()
+            m = model(sid, cp)
+            if m.counts:
+                bounds.append(({sid}, _solve(cp, [m], [], time_limit, seed, plan)[0]))
+    plan.shortages = sum(plan.short.values())
+    plan.shortage_bound = sum(b for _, b in bounds)
     return plan

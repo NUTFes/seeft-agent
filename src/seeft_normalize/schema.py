@@ -6,6 +6,7 @@ CONSTRAINT を将来用に定義しておく。三値は Optional[bool](None=unk
 
 from __future__ import annotations
 
+import re
 from enum import Enum
 from typing import Optional
 
@@ -122,7 +123,10 @@ class Constraint(BaseModel):
     params: dict = Field(default_factory=dict)
 
 
-STATUS_WORDS = frozenset({"休憩", "院講待機"})  # meta に指定がないときの既定
+# meta に指定がないときの既定
+STATUS_WORDS = frozenset({"休憩", "院講待機"})
+MEAL_WORDS = ("食事", "朝食", "昼食", "夕食", "夜食")
+MEAL_SLOTS = 2  # 1人が1回の食事に使うコマ数(30分)
 
 
 class IntermediateSchema(BaseModel):
@@ -139,6 +143,19 @@ class IntermediateSchema(BaseModel):
     def status_words(self) -> set[str]:
         """タスクマスタにもあるが、タスクではなく状態(休憩・待機)として扱う語。"""
         return set(self.meta.get("status_words", STATUS_WORDS))
+
+    def is_meal(self, task: Task) -> bool:
+        """食事か。マスタではタスクだが、仕事ではなく、全員が1回ずつ取るものとして扱う。
+
+        「朝 食事 (1日目)」のように、末尾のかっこを除いて食事の語で終わるもの。
+        「夜ご飯準備」や「食事配布」は仕事なので含まない。
+        """
+        name = re.sub(r"\s*[((][^()()]*[))]\s*$", "", task.name).strip()
+        return name.endswith(tuple(self.meta.get("meal_words", MEAL_WORDS)))
+
+    @property
+    def meal_slots(self) -> int:
+        return self.meta.get("meal_slots", MEAL_SLOTS)
 
     def without_reference(self) -> "IntermediateSchema":
         """参照シフトを除いた、方式A/Bへの入力。答えが見えた状態で解かせないため。"""

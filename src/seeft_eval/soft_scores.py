@@ -1,6 +1,8 @@
 """Soft スコア(S1–S9)。SCORING.md §3.2・§4.2 準拠。
 
 各項目の充足度を 0–1 で出し、重みを掛けて合計する(満点100)。
+食事は仕事に数えない(稼働・連続稼働・細切れ・人数のどれにも入れない)。30分なので休憩にもならない。
+
 対象が1件もない項目の充足度は、人を対象とするもの(S1・S3・S6・S7・S8・S9)は 0、
 切り替えや交代を対象とするもの(S4・S5)と S2 は 1 とする。
 空のシフト表が、休憩や負担の項目で高得点になるのを防ぐため。
@@ -18,11 +20,11 @@ from seeft_normalize.schema import (
     AssignStatus, Assignment, Constraint, Hardness, IntermediateSchema, Person, Task)
 
 from .config import ScoringConfig, load_config
-from .context import EvalContext
+from .context import MEAL, EvalContext
 
 EXECUTIVE_ROLES = {"委員長", "副委員長", "局長", "副局長"}  # 部門長は休憩を取る前提
 REST_SLOTS = 4  # 休んだとみなす最短の長さ(1時間)
-_MOVABLE = {AssignStatus.break_, AssignStatus.standby, AssignStatus.unassigned}
+_MOVABLE = {AssignStatus.break_, AssignStatus.standby, AssignStatus.unassigned, MEAL}
 
 
 class SoftItem(BaseModel):
@@ -53,19 +55,19 @@ def _mean(values: list[float], default: float) -> tuple[float, int]:
     return (sum(values) / len(values) if values else default), len(values)
 
 
-def _runs(day: list[AssignStatus], status: AssignStatus) -> list[int]:
+def _runs(day: list[str], status: AssignStatus) -> list[int]:
     """status が連続する区間の長さ。"""
     return [len(list(g)) for s, g in groupby(day) if s == status]
 
 
-def rest_pattern(day: list[AssignStatus]) -> tuple[list[int], list[int]]:
+def rest_pattern(day: list[str]) -> tuple[list[int], list[int]]:
     """1日を(ひと続きの稼働コマ数, 数えてよい休憩のコマ数)に分ける。
 
     - 稼働は、1時間以上の休みか不在を挟むまで続いているとみなす。15分の移動は休みではない
     - 休憩は、それまでに合計1時間以上働いていて、後にも仕事があるものだけを数える。
       後の仕事の長さは問わない(午後に休み、夜に30分だけ片付けに入る人は休めている)
     """
-    def kind(s: AssignStatus) -> str:
+    def kind(s: str) -> str:
         return ("work" if s == AssignStatus.assigned
                 else "away" if s == AssignStatus.unavailable else "rest")
 
@@ -105,7 +107,7 @@ def _wish(ctx: EvalContext, params: dict) -> tuple[float, int]:
     scores = []
     for pid in ctx.workers:
         free = [sid for sid in ctx.slots if (pid, sid) not in ctx.unavailable]
-        used = sum((pid, sid) in ctx.tasks_by_cell for sid in free)
+        used = sum(ctx.job(pid, sid) is not None for sid in free)
         ratio = used / len(free) if free else 1.0
         scores.append(min(1.0, (1 - ratio) / (1 - limit)))
     return _mean(scores, 0.0)
@@ -115,7 +117,7 @@ def _staff_opt(ctx: EvalContext, params: dict) -> tuple[float, int]:
     """S2: タスク × 稼働コマごとに、配置人数が適性人数に近いほど高い。"""
     scores = []
     for t in ctx.tasks.values():
-        if not t.opt_staff or t.name in ctx.status_words:
+        if not t.opt_staff or t.name in ctx.status_words or t.task_id in ctx.meals:
             continue
         for sid in ctx.active_slots(t):
             n = len(ctx.members.get((t.task_id, sid), ()))
@@ -180,8 +182,7 @@ def _warp(ctx: EvalContext, params: dict) -> tuple[float, int]:
             if status != AssignStatus.assigned:
                 gap += status in _MOVABLE
                 continue
-            # 二重割り当て(H1違反)のコマは、代表として ID が最小のタスクで見る
-            task = ctx.tasks.get(min(ctx.tasks_by_cell[pid, sid]))
+            task = ctx.tasks.get(ctx.job(pid, sid))
             if prev and task and prev.task_id != task.task_id and needs_move(prev, task):
                 scores.append(float(gap >= params["move_slots"]))
             prev, gap = task, 0  # 対象外のタスクは場所が分からないので、前後の判定を切る
@@ -195,6 +196,8 @@ def _handover(ctx: EvalContext, params: dict) -> tuple[float, int]:
     """
     scores = []
     for t in ctx.tasks.values():
+        if t.task_id in ctx.meals:
+            continue
         for a, b in pairwise(ctx.active_slots(t)):
             before = ctx.members.get((t.task_id, a), set())
             after = ctx.members.get((t.task_id, b), set())
@@ -224,22 +227,14 @@ def strain(longest: int, params: dict) -> float:
     return 1 - over + over * (longest - limit) / (params["zero_at_slots"] - limit)
 
 
-def stint_goal(task: Task, active: int, params: dict) -> int:
-    """1回に続けてほしいコマ数。active は業務の稼働コマ数。0なら細切れを判定しない。"""
-    if any(k in task.name for k in params["exempt_keywords"]):
-        return 0
-    return min(params["min_slots"], active)
-
-
 def _stint(ctx: EvalContext, params: dict) -> tuple[float, int]:
     """S9: 1つの仕事を続けた長さが、目安(1時間)に届いているか。仕事1回ごとの平均。"""
-    goals = {t.task_id: stint_goal(t, len(ctx.active_slots(t)), params)
+    # もともと短い業務は、その長さまで続ければよい
+    goals = {t.task_id: min(params["min_slots"], len(ctx.active_slots(t)))
              for t in ctx.tasks.values()}
     scores = []
     for pid in ctx.workers:
-        # 二重割り当て(H1違反)のコマは、代表として ID が最小のタスクで見る
-        row = (min(ctx.tasks_by_cell.get((pid, sid), [""])) for sid in ctx.slots)
-        for tid, g in groupby(row):
+        for tid, g in groupby(ctx.job(pid, sid) for sid in ctx.slots):
             if goal := goals.get(tid):  # 対象外のタスクは、本来の長さが分からない
                 scores.append(min(1.0, len(list(g)) / goal))
     return _mean(scores, 0.0)

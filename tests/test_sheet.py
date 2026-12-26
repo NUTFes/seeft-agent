@@ -214,3 +214,12 @@ def test_formula_like_name_stays_text(tmp_path):
 def test_no_findings_still_writes_a_file(tmp_path):
     assert write_sheet(tmp_path / "q.xlsx", make_schema(), []) == {}
     assert len(SLOTS) == 72 and (tmp_path / "q.xlsx").exists()
+
+
+def test_meal_time_can_be_answered(tmp_path):
+    s = make_schema(dict(task_id="M", name="夜 食事", opt_staff=1, max_staff=1,
+                         start_time="08:30", end_time="21:00"))
+    row, = build_rows(s, diagnose(s))["総務局"].rows
+    assert "書き間違い" in row.text and row.fields == {"start_time", "end_time"}
+    got = answers_of(tmp_path, s, {"M": {"開始": "20:30", "終了": "21:30"}})
+    assert diagnose(apply_fixes(s, got.fixes)) == []

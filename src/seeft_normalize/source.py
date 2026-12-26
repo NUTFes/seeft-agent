@@ -54,6 +54,7 @@ class Words(_Strict):
     standby: StrList
     absent: StrList
     present: StrList
+    meal: StrList
 
     def says_present(self, cell: str) -> bool:
         """1文字の語(○ など)は完全一致、それ以外は部分一致で見る。"""
@@ -77,6 +78,7 @@ class SourceFormat(_Strict):
     columns: dict[str, dict[str, StrList]]
     words: Words
     staff_words: StaffWords
+    meal_slots: int = Field(gt=0)
 
     @property
     def source(self) -> str:

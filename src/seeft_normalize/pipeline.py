@@ -103,6 +103,8 @@ def build_schema(data_dir: str | Path, day: str, weather: str = "晴れ",
             "source": fmt.source,
             "scope": {"day": day, "weather": weather},
             "status_words": sorted({*fmt.words.break_, *fmt.words.standby}),
+            "meal_words": fmt.words.meal,
+            "meal_slots": fmt.meal_slots,
             "cross_bureaus": fmt.cross_bureaus,
             "capacity_by_bureau": build_capacity_dict(people),
             "counts": {

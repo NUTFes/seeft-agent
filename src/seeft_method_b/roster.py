@@ -4,8 +4,8 @@
 2. 2人の予定を入れ替える、1人を外す・足す・別の業務に回す、を多数試し、
    ペナルティが減るものを採る(焼きなまし法)
 
-守ること(H1–H5): 最低人数を割るタスク × コマと足りない人数は、1 の時点より増やさない。
-最大人数・レベル・不在も必ず守る。compiler.py が証明した「これ以上は減らせない」はそのまま残る。
+守ること(H1–H5・H8): 最低人数を割るタスク × コマと足りない人数は、1 の時点より増やさない。
+最大人数・レベル・不在も必ず守り、食事は時間帯の中で動かすだけで、なくさない。compiler.py が証明した「これ以上は減らせない」はそのまま残る。
 人数は適性人数(S2)から離れることがある。休憩に回す人を作るため。
 
 1つの CP-SAT モデルにしないのは、人 × コマ × タスクの変数が23万を超え、解き切れないため。
@@ -30,13 +30,13 @@ from itertools import accumulate, groupby
 from seeft_eval.config import load_config
 from seeft_eval.context import EvalContext
 from seeft_eval.soft_scores import (
-    REST_SLOTS, is_rest_exempt, move_rule, rest_pattern, stint_goal, strain)
+    REST_SLOTS, is_rest_exempt, move_rule, rest_pattern, strain)
 from seeft_normalize.schema import AssignStatus, Assignment, Constraint, IntermediateSchema
 
 from .compiler import HeadcountPlan
 from .declarations import ROSTER_PARAMS
 
-IDLE, AWAY = -1, -2
+IDLE, AWAY = -1, -2  # -3 以下は食事(食事ごとに1つずつ小さくする)
 STEPS = 3_000_000    # 組み替えを試す回数。44th の1日分で約30秒
 CHOP_FACTOR = 3      # 組み替えの間だけ、細切れ(S9)を配点の何倍で効かせるか。44th の3日分では、
                      # 合計点はほぼ同じ(-0.4〜+1.0)のまま、S9 が 0.78〜0.84 から 0.90〜0.94 に上がった
@@ -52,7 +52,8 @@ def _initial(ctx: EvalContext, plan: HeadcountPlan) -> dict[tuple[str, str], str
     for sid in ctx.slots:
         need = {(tid, b): n for (tid, s), row in plan.counts.items() if s == sid
                 for b, n in row.items()}
-        free = {pid for pid in ctx.people if (pid, sid) not in ctx.unavailable}
+        free = {pid for pid in ctx.people
+                if (pid, sid) not in ctx.unavailable and (pid, sid) not in plan.meals}
         now: dict[str, str] = {}
         for pid, tid in previous.items():
             key = (tid, ctx.people[pid].bureau)
@@ -102,7 +103,8 @@ class _Search:
         ctx = self.ctx
         self.slots = list(ctx.slots)
         self.people = list(ctx.people.values())
-        self.tasks = [t for t in ctx.tasks.values() if t.name not in ctx.status_words]
+        self.tasks = [t for t in ctx.tasks.values() 
+                      if t.name not in ctx.status_words and t.task_id not in ctx.meals]
         self.index = {t.task_id: i for i, t in enumerate(self.tasks)}
         self.n_slots = len(self.slots)
         bureaus = {b: i for i, b in enumerate(
@@ -165,16 +167,27 @@ class _Search:
                        for n in range(self.n_slots + 1)]
         self.max_load = params.get("wish", {}).get("max_load_ratio", 0.0)
         # タスク → 続けたコマ数 → S9 の減点の割合
-        goals = [stint_goal(t, len(a), params["stint"]) if "stint" in params else 0
-                 for t, a in zip(self.tasks, self.active)]
+        goals = [min(params["stint"]["min_slots"], len(a)) if "stint" in params else 0
+                 for a in self.active]
         self.choppy = [[max(0.0, 1 - n / g) if g else 0.0 for n in range(self.n_slots + 1)]
                        for g in goals]
         self.needs_rest = [not is_rest_exempt(p) for p in self.people]
 
     # ---- 状態 ----
 
-    def load(self, placed: dict[tuple[str, str], str]) -> None:
+    def load(self, placed: dict[tuple[str, str], str], meals: dict[tuple[str, str], str]) -> None:
+        self.meal_ids = sorted(set(meals.values()))
+        code = {tid: AWAY - 1 - i for i, tid in enumerate(self.meal_ids)}
+        at = {sid: s for s, sid in enumerate(self.slots)}
+        # 食事の記号 → (時間帯のコマ, 1人が使うコマ数)
+        self.windows = {}
+        for c in self.constraints:
+            if c.type == "meal" and (tid := c.params["task_id"]) in code:
+                self.windows[code[tid]] = (
+                    [at[sid] for sid in self.ctx.active_slots(self.ctx.tasks[tid])],
+                    c.params["slots"])
         self.rows = [[self.index[placed[p.person_id, sid]] if (p.person_id, sid) in placed
+                      else code[meals[p.person_id, sid]] if (p.person_id, sid) in meals
                       else AWAY if (p.person_id, sid) in self.ctx.unavailable else IDLE
                       for sid in self.slots] for p in self.people]
         self.free = [sum(v != AWAY for v in row) for row in self.rows]
@@ -216,7 +229,7 @@ class _Search:
 
     def person(self, p: int, row: list[int]) -> _Person:
         """休憩と連続稼働の数え方は soft_scores.rest_pattern と同じ。速くするため別に書いている。"""
-        load = bad = short = longest = stretch = gap = blocks = waiting = 0
+        load = bad = short = longest = stretch = gap = rest = blocks = waiting = 0
         last = -1
         for v, g in groupby(row):
             n = len(list(g))
@@ -228,15 +241,16 @@ class _Search:
                 short += self.choppy[v][n]
                 if last >= 0:
                     bad += v != last and gap < self.move_slots and self.far[last][v]
-                last, gap, waiting = v, 0, 0
+                last, gap, rest, waiting = v, 0, 0, 0
             elif v == AWAY:
-                stretch = 0
-            else:
+                stretch = rest = 0
+            else:  # 空きか食事。続いていれば、合わせて1時間で休みとみなす
                 gap += n
-                if n >= REST_SLOTS:
+                rest += n
+                if rest >= REST_SLOTS:
                     stretch = 0
-                    if load >= REST_SLOTS:
-                        waiting += n // self.block
+                if v == IDLE and n >= REST_SLOTS <= load:
+                    waiting += n // self.block
         blocks = min(blocks, self.max_blocks)
         cost = bad * self.w_warp + short * self.w_stint + self.strain[longest] * self.w_fatigue
         if load:
@@ -296,13 +310,19 @@ class _Search:
         sp, sq = rp[a:b], rq[a:b]
         if sp == sq:
             return False
+        if min(sp) < AWAY or min(sq) < AWAY:
+            # 食事は、2人とも丸ごと入っているか、同じ時刻のときだけ入れ替える
+            mp, mq = [v if v < AWAY else 0 for v in sp], [v if v < AWAY else 0 for v in sq]
+            if mp != mq and any(m.count(v) != self.windows[v][1]
+                                for v in {*mp, *mq} - {0} for m in (mp, mq)):
+                return False
         bp, bq = self.bureau[p], self.bureau[q]
         if bp != bq or AWAY in sp or AWAY in sq:
             for i, (x, y) in enumerate(zip(sp, sq)):
                 if x == y:
                     continue
                 if x == AWAY or y == AWAY:
-                    if x >= 0 or y >= 0:
+                    if x != IDLE and y != IDLE:
                         return False
                     sp[i], sq[i] = y, x  # 不在は本人に残す
                 elif x >= 0 and not self.allowed(x, a + i, bp, bq):
@@ -335,16 +355,14 @@ class _Search:
             self.stay[t][s] += d
         return True
 
-    def try_put(self, p: int, a: int, b: int, t: int, limit: float) -> bool:
-        """1人の [a, b) を、タスク t(IDLE なら仕事なし)にする。人数が変わる。"""
+    def try_change(self, p: int, new: list[int], a: int, b: int, limit: float) -> bool:
+        """1人の [a, b) を new のとおりに変える。人数が変わる。"""
         row, bureau = self.rows[p], self.bureau[p]
         delta = 0.0
         for s in range(a, b):
-            x = row[s]
+            x, t = row[s], new[s]
             if x == t:
                 continue
-            if x == AWAY:
-                return False
             if x >= 0:
                 n = self.count[x][s]
                 if n <= self.floor[x][s]:
@@ -360,7 +378,6 @@ class _Search:
                         and (self.level[t] == 3 or not self.owners[t][s]):
                     return False
                 delta += self.staff_cost[t][n + 1] - self.staff_cost[t][n]
-        new = row[:a] + [t] * (b - a) + row[b:]
         if new == row:
             return False
         touched = {(v, s) for s in range(max(0, a - 1), b) for v in (row[s], new[s]) if v >= 0}
@@ -381,6 +398,29 @@ class _Search:
             if bureau == self.owner[v]:
                 self.owners[v][s] += (new[s] == v) - (row[s] == v)
         return True
+
+    def put(self, p: int, a: int, b: int, t: int, limit: float) -> bool:
+        """1人の [a, b) を、タスク t(IDLE なら仕事なし)にする。食事と不在は動かさない。"""
+        row = self.rows[p]
+        if a >= b or min(row[a:b]) <= AWAY:
+            return False
+        return self.try_change(p, row[:a] + [t] * (b - a) + row[b:], a, b, limit)
+
+    def move_meal(self, p: int, code: int, a: int, keep: bool, limit: float) -> bool:
+        """食事の開始を a コマ目に移す。keep なら、移した先にあった仕事を元の食事の時間に回す。"""
+        row = self.rows[p]
+        old = row.index(code)
+        n = row.count(code)
+        if a == old or any(v <= AWAY and v != code for v in row[a:a + n]):
+            return False
+        new = [IDLE if v == code else v for v in row]
+        moved = new[a:a + n]
+        new[a:a + n] = [code] * n
+        if keep:
+            left = [s for s in range(old, old + n) if new[s] == IDLE]
+            for s, v in zip(left, [v for v in moved if v >= 0]):
+                new[s] = v
+        return self.try_change(p, new, min(a, old), max(a, old) + n, limit)
 
     def people_ok(self, changes: list[tuple[int, list[int]]], delta: float, limit: float) -> bool:
         """人ごとの値を計算し直し、合計の増加が limit 以下なら予定を書き換える。"""
@@ -446,6 +486,15 @@ class _Search:
             if row[s] == AWAY:
                 continue
             how = rnd()
+            if how < 0.05 and self.windows:         # 食事の時刻を動かす
+                code = AWAY - 1 - int(rnd() * len(self.meal_ids))
+                window, n = self.windows[code]
+                if code in row:
+                    self.move_meal(p, code, window[int(rnd() * (len(window) - n + 1))],
+                                   rnd() < 0.5, limit)
+                continue
+            if row[s] < AWAY:
+                continue
             if how < 0.7:
                 near = mates[self.bureau[p]] if rnd() < 0.7 else workers
                 q = near[int(rnd() * len(near))]
@@ -477,7 +526,7 @@ class _Search:
                 if t >= 0:                          # 開いている時間だけに縮める
                     a = max(a, self.active[t][0])
                     b = min(b, self.active[t][-1] + 1)
-                self.try_put(p, a, b, t, limit)
+                self.put(p, a, b, t, limit)
 
     # ---- 出力 ----
 
@@ -487,11 +536,12 @@ class _Search:
         for s, sid in enumerate(self.slots):
             for p, person in enumerate(self.people):
                 v = self.rows[p][s]
-                status = (AssignStatus.assigned if v >= 0 else AssignStatus.unavailable
+                status = (AssignStatus.assigned if v >= 0 or v < AWAY else AssignStatus.unavailable
                           if v == AWAY else AssignStatus.break_ if s in by_worker.get(p, ())
                           else AssignStatus.unassigned)
                 out.append(Assignment(person_id=person.person_id, slot_id=sid, status=status,
-                                      task_id=self.tasks[v].task_id if v >= 0 else None))
+                                      task_id=self.tasks[v].task_id if v >= 0 else
+                                      self.meal_ids[AWAY - 1 - v] if v < AWAY else None))
         return out
 
     def breaks(self, row: list[int]) -> set[int]:
@@ -520,7 +570,7 @@ def assign_people(schema: IntermediateSchema, plan: HeadcountPlan,
     """steps は組み替えを試す回数。0なら人数に当てはめるだけ。"""
     ctx = EvalContext(schema, [])
     search = _Search(ctx, list(constraints), load_config().weights["staff_opt"])
-    search.load(_initial(ctx, plan))
+    search.load(_initial(ctx, plan), plan.meals)
     search.run(steps, seed)
     return search.assignments()
 

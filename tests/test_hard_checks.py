@@ -123,3 +123,32 @@ def test_message_keeps_the_original_rule():
                    params={"task_id": "T1", "n": 1}, raw_text="受付は必ず1人置く")
     v = run_hard_checks(make_schema(task()), [], [c]).violations[0]
     assert v.constraint_id == "C1" and "受付は必ず1人置く" in v.message
+
+
+MEAL = dict(name="昼食", start_time="06:30", end_time="07:30", min_staff=1, max_staff=1)
+
+
+def test_meal_is_needed_by_people_working_around_it():
+    schema = make_schema(task("T1", end_time="24:00"), task("M", **MEAL))
+    a = [put("A", 0), put("A", 8)]                              # 前後に働いているのに食事がない
+    b = [put("B", 0), put("B", 3, "M"), put("B", 4, "M"), put("B", 8)]
+    x = [put("X", 0)]                                           # 食事の前に帰る
+    (kind, _, cells), = found(schema, *a, *b, *x)
+    assert kind == "meal" and {p for p, _ in cells} == {"A"}
+
+
+def test_meal_headcount_is_not_checked():
+    """人数の欄は「1」などの仮の値なので、何人で食べても違反にしない。"""
+    schema = make_schema(task("T1", end_time="24:00"), task("M", **MEAL))
+    shift = [put(p, i, t) for p in "ABX" for i, t in ((0, "T1"), (2, "M"), (3, "M"), (6, "T1"))]
+    assert found(schema, *shift) == []
+
+
+def test_meal_exemptions():
+    away = [("A", s) for s in S[3:6]]                           # 続けて2コマ出られない
+    schema = make_schema(task("T1", end_time="24:00"), task("M", **MEAL), unavailable=away)
+    assert found(schema, put("A", 0), put("A", 8)) == []
+    dropped = make_schema(task("T1", end_time="24:00"), task("M", **{**MEAL, "min_staff": 0, "max_staff": 0}))
+    assert found(dropped, put("A", 0), put("A", 8)) == []       # 「やらない」と答えた食事
+    short = make_schema(task("T1", end_time="24:00"), task("M", **MEAL))
+    assert [k for k, *_ in found(short, put("A", 0), put("A", 3, "M"), put("A", 8))] == ["meal"]

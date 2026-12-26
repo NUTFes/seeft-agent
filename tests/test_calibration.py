@@ -16,8 +16,8 @@ def test_reference_hard_baseline(schema):
     r = run_hard_checks(schema, schema.assignments)
     assert r.counts == {
         "uniqueness": 0, "availability": 102,
-        "staff_min": 973, "staff_max": 189, "level_fit": 60}
-    assert r.total == 1324
+        "staff_min": 967, "staff_max": 185, "level_fit": 60, "meal": 81}
+    assert r.total == 1395
     assert (r.assigned_outside_window, r.assigned_out_of_scope) == (896, 117)
 
 
@@ -32,12 +32,17 @@ def test_reference_level_breakdown(schema):
 def test_reference_soft_baseline(schema):
     """設定を変えると値も変わる。config_hash で、どの設定の値かを示す。"""
     r = run_soft_scores(schema, schema.assignments)
-    assert r.config_hash == "467141283c80"
-    assert r.score == pytest.approx(60.0, abs=0.05)
+    assert r.config_hash == "c89d1eeb8426"
+    assert r.score == pytest.approx(59.7, abs=0.05)
     assert {i.type: (round(i.satisfaction, 3), i.n) for i in r.items} == {
-        "wish": (0.869, 226), "staff_opt": (0.520, 1968), "break": (0.499, 210),
-        "warp": (0.470, 547), "handover": (0.690, 242), "load_balance": (0.817, 226),
-        "fatigue": (0.548, 226), "break_fairness": (0.358, 210),
+        "wish": (0.9, 226),
+        "staff_opt": (0.523, 1958),
+        "break": (0.414, 210),
+        "warp": (0.493, 572),
+        "handover": (0.693, 241),
+        "load_balance": (0.792, 226),
+        "fatigue": (0.595, 226),
+        "break_fairness": (0.324, 210),
         "stint": (0.919, 1513)}
 
 
