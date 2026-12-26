@@ -15,7 +15,7 @@ import pandas as pd
 from pydantic import BaseModel
 
 from seeft_normalize.schema import (
-    AssignStatus, Assignment, Constraint, Hardness, IntermediateSchema, Task)
+    AssignStatus, Assignment, Constraint, Hardness, IntermediateSchema, Person, Task)
 
 from .config import ScoringConfig, load_config
 from .context import EvalContext
@@ -57,12 +57,13 @@ def _runs(day: list[AssignStatus], status: AssignStatus) -> list[int]:
     return [len(list(g)) for s, g in groupby(day) if s == status]
 
 
+def is_rest_exempt(p: Person) -> bool:
+    """執行部・元執行部は立場上休憩を取らないため、休憩の評価から除く。"""
+    return p.is_rest_exempt or p.is_alumni_lead or bool(EXECUTIVE_ROLES & set(p.role))
+
+
 def _break_targets(ctx: EvalContext) -> list[str]:
-    """休憩を評価する人。執行部・元執行部は立場上休憩を取らないため除く。"""
-    def exempt(pid: str) -> bool:
-        p = ctx.people[pid]
-        return p.is_rest_exempt or p.is_alumni_lead or bool(EXECUTIVE_ROLES & set(p.role))
-    return [pid for pid in ctx.workers if not exempt(pid)]
+    return [pid for pid in ctx.workers if not is_rest_exempt(ctx.people[pid])]
 
 
 def _wish(ctx: EvalContext, params: dict) -> tuple[float, int]:
@@ -118,8 +119,8 @@ def _break_fairness(ctx: EvalContext, params: dict) -> tuple[float, int]:
             len(slots))
 
 
-def _warp(ctx: EvalContext, params: dict) -> tuple[float, int]:
-    """S4: 場所が変わるタスク切り替えのうち、移動コマを確保した割合。
+def move_rule(params: dict) -> Callable[[Task, Task], bool]:
+    """2つのタスクを続けて行うとき、間に移動コマが要るかを判定する関数を返す。
 
     場所は作業場所、なければ集合場所で見る。
     """
@@ -138,6 +139,12 @@ def _warp(ctx: EvalContext, params: dict) -> tuple[float, int]:
         return not (params["exempt_same_bureau_event"] and a.owner_bureau is not None
                     and a.owner_bureau == b.owner_bureau and is_event(a) and is_event(b))
 
+    return needs_move
+
+
+def _warp(ctx: EvalContext, params: dict) -> tuple[float, int]:
+    """S4: 場所が変わるタスク切り替えのうち、移動コマを確保した割合。"""
+    needs_move = move_rule(params)
     scores = []
     for pid in ctx.workers:
         prev, gap = None, 0

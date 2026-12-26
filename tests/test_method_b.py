@@ -4,10 +4,13 @@ from collections import Counter
 
 import pytest
 
+from seeft_eval.context import EvalContext
 from seeft_eval.hard_checks import run_hard_checks
 from seeft_eval.report import evaluate
-from seeft_method_b.compiler import ALWAYS_ON, COMPILERS
-from seeft_method_b.declarations import PARAMS, DeclarationError, parse_declarations
+from seeft_method_b.compiler import ALWAYS_ON, COMPILERS, plan_headcount
+from seeft_method_b.declarations import (
+    PARAMS, ROSTER_PARAMS, DeclarationError, parse_declarations)
+from seeft_method_b.roster import IDLE, _initial, _Search, summarize_rest
 from seeft_method_b.run import default_declarations, generate_shift
 from seeft_normalize.schema import Availability, IntermediateSchema, Person, Task
 from seeft_normalize.slots import build_slots
@@ -28,13 +31,13 @@ def make_schema(*tasks, away=()):
 
 
 def solve(schema, declarations=None):
-    shift, plan = generate_shift(schema, declarations, time_limit=5)
+    shift, plan = generate_shift(schema, declarations, time_limit=5, steps=2000)
     placed = {a.person_id: a.task_id for a in shift if a.status == "assigned"}
     return placed, plan, run_hard_checks(schema, shift)
 
 
 def test_every_declared_type_has_a_compiler():
-    assert PARAMS.keys() == COMPILERS.keys() | ALWAYS_ON
+    assert PARAMS.keys() == COMPILERS.keys() | ALWAYS_ON | ROSTER_PARAMS.keys()
 
 
 def test_reaches_target_headcount():
@@ -89,18 +92,22 @@ def test_declarations_report_all_errors_at_once():
          "params": {"task_id": "T999", "n": 1}},
         {"constraint_id": "1", "type": "staff_max", "hardness": "hard",
          "params": {"task_id": "T", "n": -1}},
-        {"constraint_id": "3", "type": "warp", "hardness": "soft"},
+        {"constraint_id": "3", "type": "keyman", "hardness": "soft"},
         {"constraint_id": "4", "type": "staff_opt", "hardness": "hard",
          "params": {"task_id": "T", "n": 1}},
         {"constraint_id": "5", "type": "level_fit", "hardness": "hard",
          "params": {"task_id": "T", "level": 3, "owner_bureau": "架空局"}},
         {"type": "uniqueness"},
+        {"constraint_id": "7", "type": "fatigue", "hardness": "soft",
+         "params": {"max_consecutive_slots": 12}},
+        {"constraint_id": "8", "type": "fatigue", "hardness": "soft",
+         "params": {"max_consecutive_slots": 0}},
     ]
     with pytest.raises(DeclarationError) as e:
         parse_declarations(bad, schema)
     text = "\n".join(e.value.errors)
-    for word in ("T999", "重複", "): n - ", "warp",
-                 "soft で宣言", "架空局", "6件目"):
+    for word in ("T999", "重複", "): n - ", "keyman",
+                 "soft で宣言", "架空局", "6件目", "1件だけ", "max_consecutive_slots"):
         assert word in text
 
 
@@ -108,13 +115,13 @@ def test_result_is_reproducible_and_ignores_the_reference():
     schema = generate(0)
     assert schema.assignments and schema.without_reference().assignments == []
     empty = schema.model_copy(update={"assignments": []})
-    assert generate_shift(schema)[0] == generate_shift(empty)[0]
+    assert generate_shift(schema, steps=20000)[0] == generate_shift(empty, steps=20000)[0]
 
 
 @pytest.mark.parametrize("seed", range(3))
 def test_solves_synthetic_day_without_violation(seed):
     schema = generate(seed)
-    shift, plan = generate_shift(schema)
+    shift, plan = generate_shift(schema, steps=0)
     r = evaluate(schema, shift)
     assert r.hard.total == plan.shortages == 0
     # 手本は必ず条件を満たす。人数の点は、最適化した方が手本以上になる
@@ -125,9 +132,114 @@ def test_solves_synthetic_day_without_violation(seed):
 
 def test_44th_day1_minimum_shortage(schema):
     """44th の条件では、最低人数を割るタスク × コマを52より減らせない(証明済みの下限)。"""
-    shift, plan = generate_shift(schema)
+    shift, plan = generate_shift(schema, steps=100_000)
     r = evaluate(schema, shift)
     assert plan.shortages == plan.shortage_bound == 52
     assert Counter(r.hard.counts) == {"uniqueness": 0, "availability": 0, "staff_min": 52,
                                       "staff_max": 0, "level_fit": 0}
     assert r.hard.assigned_outside_window == r.hard.assigned_out_of_scope == 0
+
+
+# ---- 個人の割り当て(roster.py) ----
+
+def search_of(schema, steps=0, declarations=None):
+    schema = schema.without_reference()
+    constraints = parse_declarations(declarations or default_declarations(schema), schema)
+    ctx = EvalContext(schema, [])
+    search = _Search(ctx, constraints, staff_weight=28)
+    search.load(_initial(ctx, plan_headcount(schema, constraints)))
+    search.run(steps, seed=0)
+    return search
+
+
+def day(**hours):
+    """{タスク名: (開始, 終了)} を、時刻(6時始まり)で並べた1日。"""
+    row = [IDLE] * len(SLOTS)
+    for tid, (start, end) in hours.items():
+        at = slice(round((start - 6) * 4), round((end - 6) * 4))
+        row[at] = ["TUV".index(tid)] * (at.stop - at.start)
+    return row
+
+
+@pytest.fixture
+def three_places():
+    """A の1日を手で組むための、場所の違う3つの業務。"""
+    return search_of(make_schema(*[dict(task_id=t, min_staff=0, opt_staff=1, work_place=t,
+                                        end_time="24:00") for t in "TUV"]))
+
+
+@pytest.mark.parametrize("hours, rests", [
+    (dict(T=(8, 10), U=(11, 13), V=(14, 16)), [(10, 11), (13, 14)]),
+    (dict(T=(8, 10), U=(11.5, 13)), [(10.25, 11.25)]),         # 余りは移動に使う
+    (dict(T=(8, 10), U=(15, 17)), [(10.25, 12.25)]),           # 空きが長くても計2時間まで
+    (dict(T=(8, 10), U=(10.75, 13)), []),                      # 45分では休憩にならない
+    (dict(T=(8, 8.5), U=(9.5, 17)), []),                       # 30分働いただけの後は数えない
+    (dict(T=(8, 16)), []),                                     # 仕事の前後は休憩ではない
+])
+def test_break_is_between_work(three_places, hours, rests):
+    row = day(**hours)
+    slots = {s for a, b in rests for s in range(int((a - 6) * 4), int((b - 6) * 4))}
+    assert three_places.breaks(row) == slots
+    assert three_places.person(0, row).blocks * 4 == len(slots)
+
+
+def test_costs_grow_with_strain(three_places):
+    cost = lambda **hours: three_places.person(0, day(**hours)).cost
+    rested = cost(T=(8, 11), U=(12, 15), V=(16, 18))
+    assert rested < cost(T=(8, 11), U=(11, 14), V=(16, 18))         # 移動時間がない
+    # 上限を超えるほど重い。15分の空きでは連続稼働は途切れない
+    assert cost(T=(8, 12)) < cost(T=(8, 13)) < cost(T=(8, 15))
+    assert cost(T=(8, 11), U=(11.25, 14.25)) > cost(T=(8, 11), U=(12, 15))
+    # 細切れは、同じ稼働時間のまとまった仕事より重い
+    assert cost(T=(8, 8.5), U=(8.75, 9.25), V=(9.5, 10)) > cost(T=(8, 9.5))
+
+
+@pytest.mark.parametrize("seed", range(2))
+def test_incremental_values_match_a_recount(seed):
+    """差分で更新した値が、最初から数え直した値と一致する。"""
+    schema = generate(seed)
+    s = search_of(schema, steps=30_000)
+    placed = {(p.person_id, sid): s.tasks[v].task_id for p, row in zip(s.people, s.rows)
+              for sid, v in zip(s.slots, row) if v >= 0}
+    fresh = _Search(s.ctx, s.constraints, staff_weight=28)
+    fresh.load(placed)
+    for name in ("rows", "count", "owners", "stay", "near", "spread", "total_load", "rest"):
+        assert getattr(s, name) == getattr(fresh, name), name
+    # 採点と同じ式の項目は、採点の結果とも一致する
+    items = {i.type: i for i in evaluate(schema, s.assignments()).soft.items}
+    lost = lambda t: items[t].weight - items[t].points
+    assert s.balance_cost(s.spread, s.total_load) == pytest.approx(lost("load_balance"))
+    assert s.rest_cost == pytest.approx(lost("break_fairness"))
+    staff = sum(s.staff_cost[t][s.count[t][i]] for t, a in enumerate(s.active) for i in a)
+    assert staff == pytest.approx(lost("staff_opt"))
+
+
+@pytest.mark.parametrize("seed", range(2))
+def test_rearranging_improves_without_breaking_rules(seed):
+    schema = generate(seed)
+    before, after = (evaluate(schema, generate_shift(schema, steps=n)[0]) for n in (0, 150_000))
+    assert before.hard.total == after.hard.total == 0
+    assert after.soft.score > before.soft.score + 10
+    s, t = ({i.type: i.satisfaction for i in r.soft.items} for r in (before, after))
+    assert t["break"] > s["break"] and t["warp"] > s["warp"] and t["fatigue"] > s["fatigue"]
+
+
+def test_undeclared_type_is_ignored():
+    """宣言しなければ考慮しない。休憩を宣言しなければ、休憩は置かれない。"""
+    schema = generate(0)
+    declared = [c for c in default_declarations(schema) if c.type not in ("break", "break_fairness")]
+    shift, _ = generate_shift(schema, declared, steps=5000)
+    assert not any(a.status == "break" for a in shift)
+
+
+def test_rest_summary_counts_people_without_rest():
+    schema = make_schema(dict(task_id="T", level=3, min_staff=2, end_time="12:00"))
+    rest = summarize_rest(schema, generate_shift(schema, steps=2000)[0])
+    assert (rest.targets, rest.rested, rest.overworked) == (2, 0, {"総務局": 2})
+
+
+def test_44th_day1_rearranged(schema):
+    shift, _ = generate_shift(schema, steps=300_000)
+    r = evaluate(schema, shift)
+    assert r.hard.counts["staff_min"] == r.hard.total == 52  # 休憩のために最低人数を割らない
+    assert r.soft.score > 75

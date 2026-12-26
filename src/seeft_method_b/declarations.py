@@ -10,6 +10,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from seeft_eval.config import (
+    BreakFairnessParams, BreakParams, FatigueParams, WarpParams, WishParams)
 from seeft_normalize.schema import Constraint, Hardness, IntermediateSchema
 
 
@@ -32,17 +34,28 @@ class LevelFitParams(_Params):
     owner_bureau: str
 
 
-# コンパイラが扱える type → params の型
-PARAMS: dict[str, type[_Params]] = {
+# type → params の型。1日を通した人の動きに関わるもの(roster.py が扱う)。採点と同じ型を使う
+ROSTER_PARAMS: dict[str, type[BaseModel]] = {
+    "wish": WishParams,
+    "break": BreakParams,
+    "warp": WarpParams,
+    "handover": NoParams,
+    "load_balance": NoParams,
+    "fatigue": FatigueParams,
+    "break_fairness": BreakFairnessParams,
+}
+# 扱える type → params の型
+PARAMS: dict[str, type[BaseModel]] = {
     "uniqueness": NoParams,
     "availability": NoParams,
     "staff_min": StaffParams,
     "staff_max": StaffParams,
     "staff_opt": StaffParams,
     "level_fit": LevelFitParams,
+    **ROSTER_PARAMS,
 }
 HARD_ONLY = {"uniqueness", "availability", "staff_max", "level_fit"}
-SOFT_ONLY = {"staff_opt"}
+SOFT_ONLY = {"staff_opt", *ROSTER_PARAMS}
 
 
 class DeclarationError(ValueError):
@@ -58,6 +71,7 @@ def parse_declarations(items: Iterable[dict | Constraint],
     out: list[Constraint] = []
     errors: list[str] = []
     seen: set[str] = set()
+    seen_types: set[str] = set()
     for i, item in enumerate(items, start=1):
         try:
             c = item if isinstance(item, Constraint) else Constraint.model_validate(item)
@@ -71,6 +85,11 @@ def parse_declarations(items: Iterable[dict | Constraint],
         if c.type not in PARAMS:
             errors.append(f"{label}: type「{c.type}」は扱えない。使えるのは {', '.join(PARAMS)}")
             continue
+        if c.type in ROSTER_PARAMS and c.type in seen_types:
+            errors.append(f"{label}: {c.type} の宣言は1件だけにする")
+        seen_types.add(c.type)
+        if c.weight < 0:
+            errors.append(f"{label}: weight は0以上にする")
         if c.type in HARD_ONLY and c.hardness != Hardness.hard:
             errors.append(f"{label}: {c.type} は hard で宣言する")
         if c.type in SOFT_ONLY and c.hardness != Hardness.soft:

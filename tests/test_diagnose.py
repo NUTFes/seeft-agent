@@ -85,7 +85,7 @@ def test_contradiction_agrees_with_the_solver(flaw, seed):
     for t in s.tasks:
         t.opt_staff, t.max_staff = max(t.opt_staff, t.min_staff), max(t.max_staff, t.min_staff)
     found = {x for f in diagnose(s) if f.kind == "contradiction" for x in f.slots}
-    shift, plan = generate_shift(s)
+    shift, plan = generate_shift(s, steps=0)
     short = {v.slot_id for v in run_hard_checks(s, shift).violations if v.type == "staff_min"}
     assert found and found == short
     assert plan.shortages == plan.shortage_bound

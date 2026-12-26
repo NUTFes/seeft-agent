@@ -6,7 +6,7 @@
 
 コマをまたぐ制約もないので、コマごとに別のモデルにして解く。速いうえ、1スレッドで
 解けるので、同じ入力なら必ず同じ結果になる(並列に解くと、同点の解のどれが返るか決まらない)。
-コマをまたぐ type(休憩・移動・交代など)は、個人を割り当てる段階で扱う。
+コマをまたぐ type(休憩・移動・交代など)は、個人を割り当てる段階(roster.py)で扱う。
 
 解き方はコマごとに3段階。
 1. 最低人数を割るタスク × コマの数を最小にする
@@ -17,7 +17,7 @@
 
 在席一意性(H1)と不在尊重(H2)は、宣言がなくても常に守る。
 
-新しい type を足すには、declarations.PARAMS と COMPILERS に1つずつ登録する。
+人数に関わる type を足すには、declarations.PARAMS と COMPILERS に1つずつ登録する。
 """
 
 from __future__ import annotations
@@ -31,6 +31,8 @@ from ortools.sat.python import cp_model
 
 from seeft_eval.context import EvalContext
 from seeft_normalize.schema import Constraint, IntermediateSchema
+
+from .declarations import ROSTER_PARAMS
 
 SCALE = 1000  # soft の点を整数にする倍率
 _Row = dict[str, cp_model.IntVar]  # 局 → 人数
@@ -170,7 +172,7 @@ def plan_headcount(schema: IntermediateSchema, constraints: Iterable[Constraint]
     ctx = EvalContext(schema, [])
     by_task = defaultdict(list)
     for c in constraints:
-        if c.type not in ALWAYS_ON:
+        if c.type not in ALWAYS_ON | ROSTER_PARAMS.keys():
             by_task[c.params["task_id"]].append(c)
     # 「休憩」などはタスクではなく状態として扱う
     active = {t.task_id: set(ctx.active_slots(t)) for t in schema.tasks
