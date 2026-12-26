@@ -7,6 +7,7 @@ import pytest
 from seeft_eval.context import EvalContext
 from seeft_eval.hard_checks import run_hard_checks
 from seeft_eval.report import evaluate
+from seeft_eval.soft_scores import rest_pattern
 from seeft_method_b.compiler import ALWAYS_ON, COMPILERS, plan_headcount
 from seeft_method_b.declarations import (
     PARAMS, ROSTER_PARAMS, DeclarationError, parse_declarations)
@@ -99,9 +100,9 @@ def test_declarations_report_all_errors_at_once():
          "params": {"task_id": "T", "level": 3, "owner_bureau": "架空局"}},
         {"type": "uniqueness"},
         {"constraint_id": "7", "type": "fatigue", "hardness": "soft",
-         "params": {"max_consecutive_slots": 12}},
+         "params": {"max_consecutive_slots": 12, "over_limit_score": 0.5, "zero_at_slots": 32}},
         {"constraint_id": "8", "type": "fatigue", "hardness": "soft",
-         "params": {"max_consecutive_slots": 0}},
+         "params": {"max_consecutive_slots": 0, "over_limit_score": 0.5, "zero_at_slots": 32}},
     ]
     with pytest.raises(DeclarationError) as e:
         parse_declarations(bad, schema)
@@ -174,6 +175,7 @@ def three_places():
     (dict(T=(8, 10), U=(15, 17)), [(10.25, 12.25)]),           # 空きが長くても計2時間まで
     (dict(T=(8, 10), U=(10.75, 13)), []),                      # 45分では休憩にならない
     (dict(T=(8, 8.5), U=(9.5, 17)), []),                       # 30分働いただけの後は数えない
+    (dict(T=(8, 10), U=(11, 11.5)), [(10, 11)]),               # 後の仕事は短くてもよい
     (dict(T=(8, 16)), []),                                     # 仕事の前後は休憩ではない
 ])
 def test_break_is_between_work(three_places, hours, rests):
@@ -210,6 +212,12 @@ def test_incremental_values_match_a_recount(seed):
     lost = lambda t: items[t].weight - items[t].points
     assert s.balance_cost(s.spread, s.total_load) == pytest.approx(lost("load_balance"))
     assert s.rest_cost == pytest.approx(lost("break_fairness"))
+    ctx = EvalContext(schema, s.assignments())
+    for p in s.workers:
+        stretches, breaks = rest_pattern(ctx.day(s.people[p].person_id))
+        assert (s.state[p].longest, s.state[p].blocks * 4) == (max(stretches), sum(breaks))
+    tired = sum(min(1, s.strain[s.state[p].longest]) for p in s.workers) / len(s.workers)
+    assert tired * items["fatigue"].weight == pytest.approx(lost("fatigue"))
     staff = sum(s.staff_cost[t][s.count[t][i]] for t, a in enumerate(s.active) for i in a)
     assert staff == pytest.approx(lost("staff_opt"))
 

@@ -12,10 +12,6 @@
 この段階の結果は最適とは証明できないが、試す回数で打ち切るので、同じ入力なら必ず同じ結果になる。
 
 採点の抜け穴を突かないための決めごと
-- 休憩は、前後に1時間以上の仕事があるものだけを数える(仕事の前後の空き時間は休憩にしない)
-- 連続稼働は、1時間以上の休みを取るまで続いているとみなし、長いほど重くする。
-  採点は15分の空きでも途切れたとみなし、超えた長さは問わない。それに合わせると、
-  朝と夜に休憩を置いて昼に10時間働かせる表が高得点になる
 - 短い仕事への細切れを避ける。採点項目にはないが、15分ごとに持ち場が変わる表は使えないため
 - 移動と交代は、良い切り替えの割合ではなく悪い切り替えの数を減らす。
   割合だと、良い切り替えを増やすだけで上がってしまう
@@ -34,7 +30,8 @@ from itertools import accumulate, groupby
 
 from seeft_eval.config import load_config
 from seeft_eval.context import EvalContext
-from seeft_eval.soft_scores import is_rest_exempt, move_rule
+from seeft_eval.soft_scores import (
+    REST_SLOTS, is_rest_exempt, move_rule, rest_pattern, strain)
 from seeft_normalize.schema import AssignStatus, Assignment, Constraint, IntermediateSchema
 
 from .compiler import HeadcountPlan
@@ -44,7 +41,6 @@ IDLE, AWAY = -1, -2
 STEPS = 3_000_000    # 組み替えを試す回数。44th の1日分で約30秒
 MIN_STINT = 4        # 1つの仕事を続ける長さの目安(コマ)。もともと短い業務は、その長さまで
 STINT_WEIGHT = 40    # 細切れの重さ。移動(S4)の配点14と比べて、短い仕事1回は移動なしの切り替え約3回分
-OVERTIME = 0.5       # 連続稼働の上限を1時間超えるごとに、疲労(S7)の重さをこの割合だけ増やす
 HOT, COLD = 0.01, 0.0005  # 焼きなましの温度(点)。1回の組み替えで動くのは 0.01 点前後
 
 
@@ -92,6 +88,7 @@ class _Person:
     cost: float
     load: int      # 稼働コマ
     blocks: int    # 休憩の回数
+    longest: int   # 休みなしに働く最長のコマ数
 
 
 @dataclass
@@ -163,7 +160,9 @@ class _Search:
             rule = move_rule(params["warp"])
             self.far = [[rule(a, b) for b in self.tasks] for a in self.tasks]
         self.move_slots = params.get("warp", {}).get("move_slots", 1)
-        self.max_run = params.get("fatigue", {}).get("max_consecutive_slots", self.n_slots)
+        # 連続稼働のコマ数 → S7 の減点の割合
+        self.strain = [strain(n, params["fatigue"]) if "fatigue" in params else 0.0
+                       for n in range(self.n_slots + 1)]
         self.max_load = params.get("wish", {}).get("max_load_ratio", 0.0)
         self.stint = [min(MIN_STINT, len(a)) for a in self.active]
         self.needs_rest = [not is_rest_exempt(p) for p in self.people]
@@ -212,38 +211,36 @@ class _Search:
         self.rest_cost = self.break_cost(self.rest)
 
     def person(self, p: int, row: list[int]) -> _Person:
-        load = bad = short = tired = stretch = gap = 0
-        before = blocks = waiting = 0  # 休憩の前の稼働、数えた休憩、まだ数えていない休憩
+        """休憩と連続稼働の数え方は soft_scores.rest_pattern と同じ。速くするため別に書いている。"""
+        load = bad = short = longest = stretch = gap = blocks = waiting = 0
         last = -1
-        for v, g in groupby([*row, AWAY]):  # 末尾の AWAY は、最後の区切りの代わり
+        for v, g in groupby(row):
             n = len(list(g))
             if v >= 0:
                 load += n
                 stretch += n
+                longest = max(longest, stretch)
+                blocks += waiting
                 short += n < self.stint[v]
                 if last >= 0:
                     bad += v != last and gap < self.move_slots and self.far[last][v]
-                last, gap = v, 0
-                continue
-            if v == IDLE:
+                last, gap, waiting = v, 0, 0
+            elif v == AWAY:
+                stretch = 0
+            else:
                 gap += n
-            if (v == AWAY or n >= self.block) and stretch:
-                # ここで一区切り。前後とも1ブロック以上働いていれば、前の休憩を数える
-                if waiting and stretch >= self.block:
-                    blocks += waiting
-                if stretch > self.max_run:
-                    tired += 1 + OVERTIME * (stretch - self.max_run) / self.block
-                before, stretch, waiting = stretch, 0, 0
-            if v == IDLE and before >= self.block:
-                waiting += n // self.block
+                if n >= REST_SLOTS:
+                    stretch = 0
+                    if load >= REST_SLOTS:
+                        waiting += n // self.block
         blocks = min(blocks, self.max_blocks)
-        cost = bad * self.w_warp + short * self.w_stint + tired * self.w_fatigue
+        cost = bad * self.w_warp + short * self.w_stint + self.strain[longest] * self.w_fatigue
         if load:
             room = (1 - load / self.free[p]) / (1 - self.max_load)
             cost += self.w_wish * max(0.0, 1 - room)
             if self.needs_rest[p] and blocks < self.min_blocks:
                 cost += self.w_break * load
-        return _Person(cost, load, blocks)
+        return _Person(cost, load, blocks, longest)
 
     def break_cost(self, rest: list[int]) -> float:
         """S8 のペナルティ。採点と同じ式を、休憩の回数ごとの人数から計算する。"""
@@ -495,29 +492,21 @@ class _Search:
 
     def breaks(self, row: list[int]) -> set[int]:
         """休憩にするコマ。person() が数えた空きを、前から順に使う。"""
-        parts = [0]  # 休憩か不在で区切った、ひと続きの稼働コマ数
-        gaps: list[tuple[int, int, int]] = []  # (前の区切りの番号, 開始, 長さ)
-        s = 0
-        for v, g in groupby(row):
+        end = max(s for s, v in enumerate(row) if v >= 0)
+        out: set[int] = set()
+        s = load = 0
+        left = self.max_blocks
+        for v, g in groupby(row[:end]):
             n = len(list(g))
             if v >= 0:
-                parts[-1] += n
-            elif v == AWAY or n >= self.block:
-                if parts[-1]:
-                    parts.append(0)
-                if v == IDLE:
-                    gaps.append((len(parts) - 2, s, n))
+                load += n
+            elif v == IDLE and n >= REST_SLOTS <= load:
+                k = min(left, n // self.block)
+                # 余りがあれば、休憩の前を1コマ空けて移動に使えるようにする
+                start = s + (n > k * self.block)
+                out |= set(range(start, start + k * self.block))
+                left -= k
             s += n
-        out: set[int] = set()
-        left = self.max_blocks
-        for i, start, n in gaps:
-            if i < 0 or min(parts[i], parts[i + 1]) < self.block:
-                continue
-            k = min(left, n // self.block)
-            # 余りがあれば、休憩の前を1コマ空けて移動に使えるようにする
-            start += n > k * self.block
-            out |= set(range(start, start + k * self.block))
-            left -= k
         return out
 
 
@@ -534,7 +523,7 @@ def assign_people(schema: IntermediateSchema, plan: HeadcountPlan,
 
 @dataclass
 class RestSummary:
-    """休めているか。S3・S7 より厳しく、15分の空きでは連続稼働が途切れたとみなさない。"""
+    """休めているか。S3・S7 と同じ数え方。"""
     targets: int            # 休憩を取るべき人(執行部などを除く、仕事のある人)
     rested: int             # うち、決められた回数の休憩を取れた人
     overworked: Counter[str]  # 1時間以上の休みなしに、上限を超えて働く人(局 → 人数)
@@ -547,17 +536,8 @@ def summarize_rest(schema: IntermediateSchema, shift: list[Assignment]) -> RestS
     targets = [pid for pid in ctx.workers if not is_rest_exempt(ctx.people[pid])]
     out = RestSummary(len(targets), 0, Counter())
     for pid in ctx.workers:
-        blocks = stretch = longest = 0
-        for status, g in groupby(ctx.day(pid)):
-            n = len(list(g))
-            if status == AssignStatus.assigned:
-                stretch += n
-                longest = max(longest, stretch)
-            elif n >= block or status == AssignStatus.unavailable:
-                stretch = 0
-            if status == AssignStatus.break_:
-                blocks += n // block
-        out.rested += pid in targets and blocks >= config.break_.min_blocks
-        if longest > limit:
+        stretches, breaks = rest_pattern(ctx.day(pid))
+        out.rested += pid in targets and sum(n // block for n in breaks) >= config.break_.min_blocks
+        if max(stretches) > limit:
             out.overworked[ctx.people[pid].bureau] += 1
     return out

@@ -49,6 +49,14 @@ class WarpParams(_Strict):
 
 class FatigueParams(_Strict):
     max_consecutive_slots: int = Field(gt=0)
+    over_limit_score: float = Field(ge=0, le=1)
+    zero_at_slots: int = Field(gt=0)
+
+    @model_validator(mode="after")
+    def _zero_after_limit(self):
+        if self.zero_at_slots <= self.max_consecutive_slots:
+            raise ValueError("zero_at_slots は max_consecutive_slots より大きくする")
+        return self
 
 
 class ScoringConfig(_Strict):

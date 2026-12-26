@@ -21,6 +21,7 @@ from .config import ScoringConfig, load_config
 from .context import EvalContext
 
 EXECUTIVE_ROLES = {"委員長", "副委員長", "局長", "副局長"}  # 部門長は休憩を取る前提
+REST_SLOTS = 4  # 休んだとみなす最短の長さ(1時間)
 _MOVABLE = {AssignStatus.break_, AssignStatus.standby, AssignStatus.unassigned}
 
 
@@ -55,6 +56,33 @@ def _mean(values: list[float], default: float) -> tuple[float, int]:
 def _runs(day: list[AssignStatus], status: AssignStatus) -> list[int]:
     """status が連続する区間の長さ。"""
     return [len(list(g)) for s, g in groupby(day) if s == status]
+
+
+def rest_pattern(day: list[AssignStatus]) -> tuple[list[int], list[int]]:
+    """1日を(ひと続きの稼働コマ数, 数えてよい休憩のコマ数)に分ける。
+
+    - 稼働は、1時間以上の休みか不在を挟むまで続いているとみなす。15分の移動は休みではない
+    - 休憩は、それまでに合計1時間以上働いていて、後にも仕事があるものだけを数える。
+      後の仕事の長さは問わない(午後に休み、夜に30分だけ片付けに入る人は休めている)
+    """
+    def kind(s: AssignStatus) -> str:
+        return ("work" if s == AssignStatus.assigned
+                else "away" if s == AssignStatus.unavailable else "rest")
+
+    stretches: list[int] = [0]
+    breaks: list[int] = []
+    waiting: list[int] = []  # 後に仕事があれば数える休憩
+    for k, g in groupby(day, key=kind):
+        cells = list(g)
+        if k == "work":
+            stretches[-1] += len(cells)
+            breaks += waiting
+            waiting = []
+        elif k == "away" or len(cells) >= REST_SLOTS:
+            if k == "rest" and sum(stretches) >= REST_SLOTS:
+                waiting += _runs(cells, AssignStatus.break_)
+            stretches.append(0)
+    return [n for n in stretches if n], breaks
 
 
 def is_rest_exempt(p: Person) -> bool:
@@ -102,7 +130,7 @@ def _break(ctx: EvalContext, params: dict) -> tuple[float, int]:
     for pid in targets:
         day = ctx.day(pid)
         load = day.count(AssignStatus.assigned)
-        blocks = sum(n // params["block_len_slots"] for n in _runs(day, AssignStatus.break_))
+        blocks = sum(n // params["block_len_slots"] for n in rest_pattern(day)[1])
         total += load
         got += load if blocks >= params["min_blocks"] else 0
     return (got / total if total else 0.0), len(targets)
@@ -110,7 +138,7 @@ def _break(ctx: EvalContext, params: dict) -> tuple[float, int]:
 
 def _break_fairness(ctx: EvalContext, params: dict) -> tuple[float, int]:
     """S8: 休憩が平局員に均等に配られ、極端に少ない人がいないか。"""
-    slots = [ctx.day(pid).count(AssignStatus.break_) for pid in _break_targets(ctx)]
+    slots = [sum(rest_pattern(ctx.day(pid))[1]) for pid in _break_targets(ctx)]
     if not sum(slots):  # 全員0コマは「均等」だが、休憩を配っていないので0とする
         return 0.0, len(slots)
     low = float(pd.Series(slots).quantile(params["low_pct"] / 100))
@@ -182,10 +210,18 @@ def _load_balance(ctx: EvalContext, params: dict) -> tuple[float, int]:
 
 
 def _fatigue(ctx: EvalContext, params: dict) -> tuple[float, int]:
-    """S7: 連続稼働が上限を超えない人の割合。"""
-    return _mean([
-        float(max(_runs(ctx.day(pid), AssignStatus.assigned)) <= params["max_consecutive_slots"])
-        for pid in ctx.workers], 0.0)
+    """S7: 休みなしに働く時間の長さ。上限までは1、超えると over_limit_score に落ち、
+    そこから zero_at_slots で0になるまで下がる。人ごとの平均。"""
+    return _mean([max(0.0, 1 - strain(max(rest_pattern(ctx.day(pid))[0]), params))
+                  for pid in ctx.workers], 0.0)
+
+
+def strain(longest: int, params: dict) -> float:
+    """S7 の減点の割合。zero_at_slots を超えると1より大きくなる。"""
+    limit, over = params["max_consecutive_slots"], params["over_limit_score"]
+    if longest <= limit:
+        return 0.0
+    return 1 - over + over * (longest - limit) / (params["zero_at_slots"] - limit)
 
 
 # type → (ID, 採点関数)

@@ -34,7 +34,9 @@ warp:                       # S4(near_places の整備後に H7 へ昇格)
     - MusicNuts
     - MUSIC NUTS
 fatigue:                    # S7
-  max_consecutive_slots: 16 # 連続4時間まで(暫定)
+  max_consecutive_slots: 16 # 連続4時間までは1点(暫定)。1時間以上の休みを取るまで続いているとみなす
+  over_limit_score: 0.5     # 上限を超えた時点の点。そこから長いほど下げる(暫定)
+  zero_at_slots: 32         # 8時間で0点(暫定)
 
 weights:                    # 合計100。仮の値(SCORING.md §7-5)
   wish: 10                  # S1

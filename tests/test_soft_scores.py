@@ -57,13 +57,19 @@ def test_staff_opt(heads, expected):
 
 
 @pytest.mark.parametrize("day, ok", [
-    ("Tbbbb" + "Tbbbb", 1), ("T" + "b" * 8, 1), ("Tbbbb", 0), ("Tbb" * 4, 0)])
+    ("TTTTbbbb" * 2 + "TTTT", 1), ("TTTT" + "b" * 8 + "TTTT", 1),
+    ("TTTTbbbbTTTT", 0), ("TTTTbb" * 5, 0),
+    ("TTTT" + "b" * 8, 0), ("b" * 8 + "TTTT", 0),    # 仕事の後や前の休みは休憩に数えない
+    ("TT" + "b" * 8 + "T" * 30, 0),                  # 30分働いただけの後も数えない
+    ("TTTT" + "b" * 8 + "TT", 1),                    # 後の仕事は短くてもよい
+    ("TT" + "bbbb" + "TT" + "b" * 8 + "T", 1),       # それまでの合計が1時間あればよい
+    ("TTTTbbbbxxxxTTTTbbbbTTTT", 1), ("TTTTxxxxbbbbxxxx", 0)])
 def test_break_needs_two_full_hours(day, ok):
     assert item("break", make_schema(), shift(A=day)).satisfaction == ok
 
 
 def test_break_is_weighted_by_load():
-    r = item("break", make_schema(), shift(A="TTT", B="T" + "b" * 8))
+    r = item("break", make_schema(), shift(A="T" * 24, B="TTTT" + "b" * 8 + "TTTT"))
     assert r.satisfaction == pytest.approx(1 / 4)
 
 
@@ -72,13 +78,13 @@ def test_break_is_weighted_by_load():
 def test_break_excludes_executives(kw):
     people = [Person(person_id="A", name="A", bureau="総務局", **kw),
               Person(person_id="B", name="B", bureau="総務局", role=["部門長"])]
-    r = item("break", make_schema(people=people), shift(A="T", B="T" + "b" * 8))
+    r = item("break", make_schema(people=people), shift(A="T", B="TTTT" + "b" * 8 + "TTTT"))
     assert (r.satisfaction, r.n) == (1, 1)
 
 
 def test_break_fairness_prefers_even_distribution():
-    even = item("break_fairness", make_schema(), shift(A="Tbbbb", B="Tbbbb"))
-    uneven = item("break_fairness", make_schema(), shift(A="T", B="T" + "b" * 8))
+    even = item("break_fairness", make_schema(), shift(A="TTTTbbbbTTTT", B="TTTTbbbbTTTT"))
+    uneven = item("break_fairness", make_schema(), shift(A="T" * 8, B="TTTT" + "b" * 8 + "TTTT"))
     assert even.satisfaction == pytest.approx(0.6 + 0.4 * 0.5)
     assert uneven.satisfaction < even.satisfaction
 
@@ -128,9 +134,14 @@ def test_load_balance():
     assert item("load_balance", make_schema(), shift(A="TTT", B="T")).satisfaction == 0.75
 
 
-@pytest.mark.parametrize("day, ok", [("T" * 16, 1), ("T" * 17, 0), ("T" * 16 + "b" + "T" * 16, 1)])
-def test_fatigue(day, ok):
-    assert item("fatigue", make_schema(), shift(A=day)).satisfaction == ok
+@pytest.mark.parametrize("day, expected", [
+    ("T" * 16, 1), ("T" * 17, 0.5 * 15 / 16), ("T" * 24, 0.25), ("T" * 32, 0), ("T" * 60, 0),
+    ("T" * 12 + "b" + "T" * 12, 0.25),            # 15分の休みや移動では途切れない
+    ("T" * 16 + "bbbb" + "T" * 16, 1), ("T" * 16 + "...." + "T" * 16, 1),
+    ("T" * 16 + "x" + "T" * 16, 1),               # 不在の間は働いていない
+])
+def test_fatigue_counts_until_a_one_hour_rest(day, expected):
+    assert item("fatigue", make_schema(), shift(A=day)).satisfaction == pytest.approx(expected)
 
 
 def test_gini():
@@ -157,9 +168,13 @@ def test_config_is_validated():
         with pytest.raises(ValidationError):
             ScoringConfig.model_validate(raw_config(weights=bad))
     with pytest.raises(ValidationError):
-        ScoringConfig.model_validate(raw_config(fatigue={"max_consecutive": 16}))
+        ScoringConfig.model_validate(raw_config(fatigue={**raw_config()["fatigue"], "max_consecutive": 16}))
+    with pytest.raises(ValidationError, match="zero_at_slots"):
+        ScoringConfig.model_validate(raw_config(
+            fatigue={**raw_config()["fatigue"], "zero_at_slots": 16}))
 
 
 def test_config_hash_changes_with_values():
-    changed = ScoringConfig.model_validate(raw_config(fatigue={"max_consecutive_slots": 12}))
+    changed = ScoringConfig.model_validate(raw_config(
+        fatigue={**raw_config()["fatigue"], "max_consecutive_slots": 12}))
     assert load_config().hash == load_config().hash != changed.hash
