@@ -17,29 +17,20 @@ person_id への対応は name(全角空白→半角で正規化) で名寄せ�
 
 from __future__ import annotations
 
-import glob
-import os
 import re
+import unicodedata
+from pathlib import Path
 
 import pandas as pd
 
 from .schema import AssignStatus, Availability
-from .slots import TIME_TO_INDEX, N_SLOTS
+from .slots import N_SLOTS, TIME_TO_INDEX
+from .source import Issues, SourceFormat, clean, match_names, name_key, read_table, time_columns
 
-
-def _norm_name(v) -> str:
-    if v is None or pd.isna(v):
-        return ""
-    return re.sub(r"\s+", " ", str(v).replace("\u3000", " ")).strip()
-
-
-def _pad_time(c) -> str:
-    """列名の時刻を HH:MM ゼロ埋めに正規化(6:00→06:00)。"""
-    s = str(c).strip()
-    if ":" not in s:
-        return s
-    h, m = s.split(":")
-    return f"{int(h):02d}:{int(m):02d}"
+NIGHT = TIME_TO_INDEX["22:00"]
+# 「出勤できる」の意味で書かれやすい語。不在と読むと希望が逆になる
+_AFFIRMATIVE = {"○", "〇", "◯", "◎", "OK", "ok", "Ok", "可", "可能", "出勤可", "参加可", "出れる",
+                "出られる", "TRUE", "はい"}
 
 
 def _is_agg_row(cells: list) -> bool:
@@ -48,80 +39,94 @@ def _is_agg_row(cells: list) -> bool:
     return bool(nonempty) and all(re.fullmatch(r"\d+", x) for x in nonempty)
 
 
-def _day_from_filename(path: str) -> str:
-    base = os.path.basename(path)
-    for key, day in [("準備日", "準備日"), ("1日目", "1日目"),
-                     ("2日目", "2日目"), ("片付け日", "片付け日"),
-                     ("準々備日", "準々備日")]:
-        if key in base:
-            return day
-    return "unknown"
-
-
-def _name_to_pid(people) -> dict[str, str]:
-    return {_norm_name(p.name): p.person_id for p in people}
+def _day_of_file(path: Path, days: list[str]) -> str | None:
+    # 長い名前から見る。「準備日」が別の日の名前の一部でも取り違えないため
+    name = unicodedata.normalize("NFC", path.name)
+    return next((d for d in sorted(days, key=len, reverse=True) if d in name), None)
 
 
 def normalize_availability(
-    pref_glob: str,
+    wish_files: list[Path],
     people,
-    day_filter: str | None = None,
+    day: str,
+    fmt: SourceFormat,
+    issues: Issues,
     backfill_names: list[str] | None = None,
-    backfill_shift_csv: str | None = None,
+    backfill_shift_csv: Path | None = None,
 ) -> list[Availability]:
-    """希望ファイル群から AVAILABILITY を構築。
+    """その日の希望ファイル群から AVAILABILITY を構築。
 
-    day_filter: 指定するとその日のファイルのみ処理(PoCは1日分スコープ)。
     backfill_names: 希望が消失しており、シフト本体から補完する人の名前。
-    backfill_shift_csv: 補完に使うシフト本体CSV(day_filter の日のもの)。
+    backfill_shift_csv: 補完に使うシフト本体CSV(同じ日のもの)。
     """
-    name2pid = _name_to_pid(people)
-    # (pid, day) -> {idx: (available, reason)}
-    table: dict[tuple[str, str], dict[int, tuple[bool, str | None]]] = {}
+    # person_id -> {idx: (available, reason)}
+    table: dict[str, dict[int, tuple[bool, str | None]]] = {}
 
-    files = sorted(glob.glob(pref_glob))
-    for f in files:
-        day = _day_from_filename(f)
-        if day_filter and day != day_filter:
+    of_day = []
+    for f in wish_files:
+        d = _day_of_file(f, fmt.days)
+        if d is None:
+            issues.error(f"{f.name}: 何日目の希望か、ファイル名から分からない"
+                         f"(知っている日: {'・'.join(fmt.days)})")
+        elif d == day:
+            of_day.append(f)
+    if wish_files and not of_day:
+        issues.error(f"「{day}」の希望ファイルがない(ほかの日の希望は{len(wish_files)}ファイルある)")
+
+    for f in of_day:
+        df = read_table(f, "grid", fmt, issues)
+        if df is None:
             continue
-        df = pd.read_csv(f, skiprows=1, dtype=str)
-        time_cols = [c for c in df.columns if re.match(r"^\d+:\d{2}$", str(c))]
-
-        for _, row in df.iterrows():
-            cells = [row[c] for c in time_cols]
-            if _is_agg_row(cells):
-                continue  # 集計行除外(名前が付いた集計行もここで落ちる)
-            pid = name2pid.get(_norm_name(row.get("名前")))
+        cols = time_columns(df)
+        # 集計行の除外(名前が付いた集計行もここで落ちる)
+        df = df[[not _is_agg_row(row) for row in df[list(cols)].itertuples(index=False)]]
+        if uncovered := [t for t, i in TIME_TO_INDEX.items()
+                         if i < NIGHT and i not in cols.values()]:
+            issues.note("希望の列がない時間帯がある。全員が出勤できるとみなす",
+                        f"{uncovered[0]}〜{uncovered[-1]}のうち{len(uncovered)}コマ({f.name})")
+        filled = 0
+        for pid, row in zip(match_names(df, people, f, issues), df.to_dict("records")):
             if pid is None:
                 continue
-            slots = table.setdefault((pid, day), {})
-            for c in time_cols:
-                idx = TIME_TO_INDEX.get(_pad_time(c))
-                if idx is None:
-                    continue
-                raw = row[c]
-                if pd.isna(raw) or not str(raw).strip():
+            slots = table.setdefault(pid, {})
+            old = {idx: available for idx, (available, _) in slots.items()}
+            for c, idx in cols.items():
+                cell = str(row[c] or "").strip()
+                if not cell:
                     slots[idx] = (True, None)
-                elif "就寝" in str(raw):
-                    slots[idx] = (True, "就寝(出勤可)")
+                elif fmt.words.says_present(cell):
+                    word = next((w for w in fmt.words.present if w in cell), cell)
+                    slots[idx] = (True, f"{word}(出勤可)")
                 else:
-                    slots[idx] = (False, str(raw).strip())
+                    filled += 1
+                    slots[idx] = (False, cell)
+                    if clean(cell) in _AFFIRMATIVE and cell not in fmt.words.absent:
+                        issues.error(
+                            f"{f.name}: 希望に「{cell}」がある。空欄以外は出勤できないと読むので、"
+                            "逆の意味になるおそれがある。出勤できる印なら format.yaml の words.present、"
+                            "不在の印なら words.absent に書く")
+            if clash := sum(slots[i][0] != was for i, was in old.items()):
+                issues.note("希望が2行以上あり、内容が違う人。後の行を使う。どちらが正しいか確認する",
+                            f"{clean(row['name'])} {clash}コマ({f.name})")
+        if (total := len(df) * len(cols)) and filled / total > 0.5:
+            issues.note("希望の半分以上が「出勤できない」。空欄 = 出勤できる、で合っているか確認する",
+                        f"{f.name}: {filled / total:.0%}")
 
-    # ---- 希望が消失した人の補完(44th検証データ限定) ----
-    if backfill_shift_csv and day_filter:
-        for name in map(_norm_name, backfill_names or []):
-            pid = name2pid.get(name)
-            if pid and (pid, day_filter) not in table:
-                table[(pid, day_filter)] = _backfill_from_shift(name, backfill_shift_csv)
+    # ---- 希望が消失した人の補完(過去年の検証データ限定) ----
+    if backfill_shift_csv and backfill_names:
+        by_name = {name_key(p.name): p.person_id for p in people}
+        shift = read_table(backfill_shift_csv, "grid", fmt, Issues())  # 問題は本体の読み込みで報告する
+        for name in map(name_key, backfill_names):
+            pid = by_name.get(name)
+            if pid and pid not in table and shift is not None:
+                table[pid] = _backfill_from_shift(name, shift)
 
-    # ---- 72コマへ展開。希望列にない深夜帯(22:00–23:45)は available デフォルト ----
+    # ---- 72コマへ展開。希望列にない時間帯は available デフォルト ----
     out: list[Availability] = []
-    for (pid, day), slots in table.items():
+    for pid, slots in table.items():
         for idx in range(N_SLOTS):
-            if idx in slots:
-                avail, reason = slots[idx]
-            else:
-                avail, reason = True, "深夜帯(希望列なし)"
+            avail, reason = slots.get(
+                idx, (True, "深夜帯(希望列なし)" if idx >= NIGHT else "希望列なし"))
             out.append(Availability(person_id=pid, slot_id=f"{day}_{idx:02d}",
                                     available=avail, reason=reason))
     return out
@@ -153,22 +158,18 @@ def apply_shift_absences(availability: list[Availability], assignments) -> int:
     return changed
 
 
-def _backfill_from_shift(name: str, shift_csv: str) -> dict[int, tuple[bool, str | None]]:
+def _backfill_from_shift(name: str, shift: pd.DataFrame) -> dict[int, tuple[bool, str | None]]:
     """希望が消失した人の availability を、シフト本体の割当から逆生成する。
 
     シフト本体で「不可」= unavailable、それ以外 = available とする。
     """
-    df = pd.read_csv(shift_csv, skiprows=1, dtype=str)
-    df = df[df["名前"].notna()]
-    row = df[df["名前"].map(_norm_name) == name]
-    if len(row) == 0:
+    rows = shift[shift["name"].map(name_key) == name]
+    if len(rows) == 0:
         return {idx: (True, "シフト本体から補完(本体欠落)") for idx in range(N_SLOTS)}
-    # 列名は 6:00、SLOT 側は 06:00 なので、ゼロ埋めしてから突き合わせる
-    cells = {_pad_time(c): v for c, v in row.iloc[0].items()}
+    cells = rows.iloc[0]
     res: dict[int, tuple[bool, str | None]] = {}
     for time, idx in TIME_TO_INDEX.items():
-        val = cells.get(time)
-        if pd.notna(val) and str(val).strip() == "不可":
+        if clean(cells.get(time)) == "不可":
             res[idx] = (False, "シフト本体から補完(不可)")
         else:
             res[idx] = (True, "シフト本体から補完(不可以外)")

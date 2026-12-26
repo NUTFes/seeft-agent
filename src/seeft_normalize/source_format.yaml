@@ -1,0 +1,67 @@
+# 元データ(CSV)の書式。既定は 44th の形。
+# 別の年で違うところだけを書いた YAML を、データと同じ場所に format.yaml として置くと上書きできる。
+# 例(列名が変わった年):
+#   edition: 45
+#   columns: {tasks: {name: [業務名]}}
+# 一覧は「足す」のではなく「置き換える」。
+# 希望は「空欄 = 出勤できる、何か書いてある = 出勤できない」と読む。
+
+edition: 44            # 現役の回。役職の年度(43rd局長 など)の判定にも使う
+
+# ファイル名のパターン。{edition} は回、? は1文字、* は任意の文字列
+files:
+  roster: ["{edition}??_シフト_ver*名簿.csv"]
+  tasks: ["{edition}??_シフト_ver*全タスク.csv"]
+  wishes: ["*{edition}??_*シフト希望*.csv"]
+  shift:               # 日付 → 組み終わったシフト。まだない年は、ファイルがなくてよい
+    1日目: ["{edition}??_シフト_ver*1日目_晴れ.csv"]
+    2日目: ["{edition}??_シフト_ver*2日目_晴れ.csv"]
+    準備日: ["{edition}??_シフト_ver*準備日.csv"]
+
+days: [準々備日, 準備日, 1日目, 2日目, 片付け日]
+weathers: [晴れ, 雨]
+cross_bureaus: [執行部, 実行委員]   # 局をまたぐ業務の管轄
+
+# 項目 → 列名の候補。見出しの行は自動で探す
+columns:
+  roster:
+    name: [名前]
+    bureau: [局]
+    dept: [部門]
+    remark: [備考]
+    grade: [学年]
+    course: [課程]
+    rookie: [新入生]
+    health_check: [検便]
+    car: [車]
+    license: [準中型免許]
+    gender: [性別]
+    tent: [テント]
+    ext_group: [参加団体]
+  tasks:
+    name: [シフト名]
+    day: [日付]
+    weather: [天気]
+    start: [開始時間]
+    end: [終了時間]
+    owner: [管轄局]
+    level: [レベル]
+    min_staff: [最低人数]
+    opt_staff: [適性人数]
+    max_staff: [最大人数]
+    meet_place: [集合場所]
+    work_place: [作業場所]
+    remark: [備考]
+  grid:                # 希望とシフト本体。これに時刻の列(6:00 など)が並ぶ
+    name: [名前]
+
+# セルの言葉
+words:
+  break: [休憩]
+  standby: [院講待機]
+  absent: [おやすみ, いない, 不可, 参加不可]
+  present: [就寝]       # 希望に書かれていても出勤できるとみなす語(1文字の語は完全一致、他は部分一致)
+staff_words:
+  maximum: [Maximum]   # 総動員
+  effort: [気合い]     # 人数の制約なし
+  everyone: [全員]

@@ -13,7 +13,6 @@ from collections import Counter
 from dataclasses import dataclass
 
 from seeft_eval.context import EvalContext
-from seeft_normalize.assignments import STATUS_WORDS
 from seeft_normalize.schema import IntermediateSchema, Task
 
 ALL = "全体"
@@ -38,7 +37,7 @@ class Capacity:
         ctx = EvalContext(schema, [])
         slots = list(ctx.slots)
         index = {sid: i for i, sid in enumerate(slots)}
-        tasks = {t.task_id: t for t in schema.tasks if t.name not in STATUS_WORDS}
+        tasks = {t.task_id: t for t in schema.tasks if t.name not in schema.status_words}
         present = Counter((p.bureau, i) for p in schema.people for sid, i in index.items()
                           if (p.person_id, sid) not in ctx.unavailable)
         bureaus = sorted({p.bureau for p in schema.people}

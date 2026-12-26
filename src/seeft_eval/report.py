@@ -27,7 +27,7 @@ class EvalReport(BaseModel):
     hard: HardCheckResult
     soft: SoftScoreResult
     fidelity: FidelityResult
-    reference_hard_counts: dict[str, int]  # 参照シフトの違反件数(比較の基準)
+    reference_hard_counts: dict[str, int] | None  # 比較の基準。参照シフトがない年は None
 
     @property
     def triple(self) -> tuple[int, float, float | None]:
@@ -42,7 +42,8 @@ def evaluate(schema: IntermediateSchema, assignments: Iterable[Assignment],
         hard=run_hard_checks(schema, assignments),
         soft=run_soft_scores(schema, assignments, config),
         fidelity=run_fidelity(schema, assignments, schema.assignments),
-        reference_hard_counts=run_hard_checks(schema, schema.assignments).counts)
+        reference_hard_counts=run_hard_checks(schema, schema.assignments).counts
+        if schema.assignments else None)
 
 
 def _percent(x: float | None) -> str:
@@ -51,15 +52,20 @@ def _percent(x: float | None) -> str:
 
 def format_report(r: EvalReport) -> str:
     hard, soft, fid = r.hard, r.soft, r.fidelity
-    base = sum(r.reference_hard_counts.values())
+    ref = r.reference_hard_counts
+
+    def versus(n: int, base: int, width: int = 0) -> str:
+        return f"参照 {base:{width}}" + ("件、" if not width else "  ") + f"差 {n - base:+d}"
+
     # hard 違反があるシフトは不成立なので、soft は参考値として括弧に入れる(SCORING.md §4.1)
     score = f"{soft.score:.1f}" if hard.feasible else f"({soft.score:.1f})"
     lines = [
         f"hard違反 {hard.total}件 / soft {score} / 参照一致度 {_percent(fid.cell_match)}",
         "",
-        f"hard違反: {hard.total}件(参照 {base}件、差 {hard.total - base:+d})",
-        *(f"  {t:13}{n:6}  参照 {r.reference_hard_counts[t]:5}"
-          f"  差 {n - r.reference_hard_counts[t]:+d}" for t, n in hard.counts.items()),
+        f"hard違反: {hard.total}件"
+        + (f"({versus(hard.total, sum(ref.values()))})" if ref else "(参照シフトなし)"),
+        *(f"  {t:13}{n:6}" + (f"  {versus(n, ref[t], 5)}" if ref else "")
+          for t, n in hard.counts.items()),
         *(f"  {t:13}未評価  {reason}" for t, reason in hard.not_evaluated.items()),
         f"  参考: 稼働時間外の割り当て {hard.assigned_outside_window}、"
         f"対象外タスクの割り当て {hard.assigned_out_of_scope}",
@@ -92,6 +98,8 @@ def main() -> None:
     args = ap.parse_args()
 
     schema = IntermediateSchema.model_validate_json(Path(args.schema).read_text(encoding="utf-8"))
+    if not args.shift and not schema.assignments:
+        ap.error("参照シフトがないので、採点するシフトを --shift で指定する")
     shift = load_shift(args.shift) if args.shift else schema.assignments
     r = evaluate(schema, shift, load_config(args.config))
     print(format_report(r))

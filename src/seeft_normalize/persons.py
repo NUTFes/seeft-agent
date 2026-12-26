@@ -12,52 +12,46 @@ DESIGN.md「正規化ルール / PERSON」「役職(備考・部門)の抽出」
 from __future__ import annotations
 
 import re
+from collections import Counter
+from pathlib import Path
 
 import pandas as pd
 
 from .schema import Gender, Person, TentSkill
+from .source import Issues, SourceFormat, clean, name_key, read_table
 
 _SPLIT = re.compile(r"[・、,，\s]+")
-CURRENT_YEAR = 44  # 44th が現役。それ未満=旧、それ超=次期
 _YEAR_PREFIX = re.compile(r"^\d+(?:st|nd|rd|th)")
-_ROLE_TOKEN = re.compile(
-    r"^(?:(?P<year>\d+)(?:st|nd|rd|th))?"
-    r"(?:(?:総務|企画|制作|渉外|情報|財務)局?)?"
-    r"(?P<role>副?委員長|副?局長|部門長)$"
-)
+_GRADE = re.compile(r"[BMD]\d")
 
 
-def _tristate(v) -> bool | None:
-    if v is None or (isinstance(v, float)) or pd.isna(v):
-        return None
-    s = str(v).strip().upper()
-    if s == "TRUE":
-        return True
-    if s == "FALSE":
-        return False
-    return None
+def role_pattern(bureaus) -> re.Pattern:
+    """役職の書き方。「渉外局長」のように局名が付くので、局の一覧から作る。"""
+    names = "|".join(sorted({re.escape(b.removesuffix("局")) for b in bureaus}, key=len,
+                            reverse=True))
+    return re.compile(
+        r"^(?:(?P<year>\d+)(?:st|nd|rd|th))?"
+        rf"(?:(?:{names})局?)?"
+        r"(?P<role>副?委員長|副?局長|部門長)$")
+
+
+def _lookup(table: dict, v, label: str, issues: Issues, default=None):
+    """決まった語だけを読む。知らない語は、空欄と同じ扱いにして知らせる。"""
+    s = clean(v).upper()
+    if s and s not in table:
+        issues.note(f"名簿の「{label}」に読めない値。空欄として扱う", clean(v))
+    return table.get(s, default)
+
+
+_TRISTATE = {"TRUE": True, "FALSE": False}
+_GENDER = {"男性": Gender.male, "女性": Gender.female}
+_TENT = {"指示できる": TentSkill.can_direct, "指示されればできる": TentSkill.can_if_directed,
+         "できない": TentSkill.cannot}
 
 
 def _norm_name(v: str) -> str:
     # 全角空白→半角、前後trim、連続空白を1つに
     return re.sub(r"\s+", " ", str(v).replace("\u3000", " ")).strip()
-
-
-def _gender(v) -> Gender | None:
-    if v is None or pd.isna(v):
-        return None
-    s = str(v).strip()
-    return {"男性": Gender.male, "女性": Gender.female}.get(s)
-
-
-def _tent(v) -> TentSkill:
-    if v is None or pd.isna(v):
-        return TentSkill.unknown
-    return {
-        "指示できる": TentSkill.can_direct,
-        "指示されればできる": TentSkill.can_if_directed,
-        "できない": TentSkill.cannot,
-    }.get(str(v).strip(), TentSkill.unknown)
 
 
 def _tokens(v) -> list[str]:
@@ -66,18 +60,18 @@ def _tokens(v) -> list[str]:
     return [t.strip() for t in _SPLIT.split(str(v)) if t.strip()]
 
 
-def _parse_role_token(token: str) -> tuple[int | None, str] | None:
+def _parse_role_token(token: str, roles_re: re.Pattern) -> tuple[int | None, str] | None:
     """役職トークンを (年度 or None, 役職名) に分解する。役職でなければ None。
 
     「渉外局長」のような局名+役職は、役職部分(局長)だけを取り出す。
     """
-    m = _ROLE_TOKEN.match(token)
+    m = roles_re.match(token)
     if not m:
         return None
     return (int(m["year"]) if m["year"] else None), m["role"]
 
 
-def _parse_affiliations(dept) -> tuple[list[str], list[str]]:
+def _parse_affiliations(dept, roles_re: re.Pattern) -> tuple[list[str], list[str]]:
     """部門列を (所属部門, 役職トークン) に分ける。
 
     役職は role で持つので、affiliations には含めない。
@@ -85,11 +79,12 @@ def _parse_affiliations(dept) -> tuple[list[str], list[str]]:
     affiliations: list[str] = []
     role_tokens: list[str] = []
     for tok in _tokens(dept):
-        (role_tokens if _parse_role_token(tok) else affiliations).append(tok)
+        (role_tokens if _parse_role_token(tok, roles_re) else affiliations).append(tok)
     return affiliations, role_tokens
 
 
-def _parse_roles(remark, dept_role_tokens: list[str]) -> dict:
+def _parse_roles(remark, dept_role_tokens: list[str], roles_re: re.Pattern,
+                 edition: int) -> dict:
     """備考列と、部門列から取り出した役職トークンからロール情報を作る。"""
     out = {
         "role": [],
@@ -103,16 +98,16 @@ def _parse_roles(remark, dept_role_tokens: list[str]) -> dict:
         out["remark_raw"] = str(remark).strip()
 
     for tok in remark_tokens + dept_role_tokens:
-        parsed = _parse_role_token(tok)
+        parsed = _parse_role_token(tok, roles_re)
         if parsed is None:
             # 備考にある役職以外の語。年度付きは現職ロールに数えない
             if not _YEAR_PREFIX.match(tok) and tok not in out["role"]:
                 out["role"].append(tok)
             continue
         year, role = parsed
-        if year is not None and year < CURRENT_YEAR:
+        if year is not None and year < edition:
             out["is_alumni_lead"] = True
-        elif year is not None and year > CURRENT_YEAR:
+        elif year is not None and year > edition:
             out["is_next_lead"] = True
         else:  # 年度表記なし、または現年度 = 現職
             out["is_current_lead"] = True
@@ -121,33 +116,45 @@ def _parse_roles(remark, dept_role_tokens: list[str]) -> dict:
     return out
 
 
-def normalize_persons(roster_csv: str) -> list[Person]:
-    # ヘッダは2行目(1行目は注意書き)
-    df = pd.read_csv(roster_csv, skiprows=1, dtype=str)
-    df = df[df["名前"].notna()].reset_index(drop=True)
+def _text(v) -> str | None:
+    return (str(v).strip() or None) if pd.notna(v) else None
+
+
+def normalize_persons(roster_csv: Path, fmt: SourceFormat, issues: Issues) -> list[Person]:
+    df = read_table(roster_csv, "roster", fmt, issues)
+    if df is None:
+        return []
+    for v in df["name"][df["bureau"].isna()]:
+        issues.error(f"{roster_csv.name}: 局が空欄の人がいる: {clean(v)}")
+    df = df[df["bureau"].notna()].reset_index(drop=True)
+    for key, n in Counter(df["name"].map(name_key)).items():
+        if n > 1:
+            issues.error(f"{roster_csv.name}: 同じ名前が{n}行ある。希望を誰のものか決められない: {key}")
+    roles_re = role_pattern({str(b).strip() for b in df["bureau"]})
+    flag = lambda row, key: _lookup(_TRISTATE, row.get(key), fmt.columns["roster"][key][0], issues)
 
     people: list[Person] = []
     for i, row in df.iterrows():
-        affiliations, dept_role_tokens = _parse_affiliations(row.get("部門"))
-        roles = _parse_roles(row.get("備考"), dept_role_tokens)
-        grade = (row.get("学年") or None)
-        grade = grade.strip() if isinstance(grade, str) else None
-        person = Person(
+        affiliations, dept_role_tokens = _parse_affiliations(row.get("dept"), roles_re)
+        grade = _text(row.get("grade"))
+        if grade and not _GRADE.match(grade):
+            issues.note("名簿の「学年」が B1・M2 の形でない。院生かどうかを判定できない", grade)
+        ext_group = _text(row.get("ext_group"))
+        people.append(Person(
             person_id=f"P{i + 1:03d}",
-            name=_norm_name(row["名前"]),
-            bureau=str(row["局"]).strip(),
+            name=_norm_name(row["name"]),
+            bureau=str(row["bureau"]).strip(),
             affiliations=affiliations,
             grade=grade,
-            course=(str(row["課程"]).strip() if pd.notna(row.get("課程")) else None),
-            is_rookie=(_tristate(row.get("新入生")) is True),
+            course=_text(row.get("course")),
+            is_rookie=(flag(row, "rookie") is True),
             is_grad=(grade.startswith("M") if grade else False),
-            health_check=_tristate(row.get("検便")),
-            has_car=_tristate(row.get("車")),
-            license=_tristate(row.get("準中型免許")),
-            gender=_gender(row.get("性別")),
-            tent_skill=_tent(row.get("テント")),
-            ext_groups=([str(row["参加団体"]).strip()] if pd.notna(row.get("参加団体")) and str(row.get("参加団体")).strip() else []),
-            **roles,
-        )
-        people.append(person)
+            health_check=flag(row, "health_check"),
+            has_car=flag(row, "car"),
+            license=flag(row, "license"),
+            gender=_lookup(_GENDER, row.get("gender"), "性別", issues),
+            tent_skill=_lookup(_TENT, row.get("tent"), "テント", issues, TentSkill.unknown),
+            ext_groups=[ext_group] if ext_group else [],
+            **_parse_roles(row.get("remark"), dept_role_tokens, roles_re, fmt.edition),
+        ))
     return people

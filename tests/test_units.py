@@ -4,13 +4,16 @@ import pytest
 
 from seeft_normalize.assignments import build_task_name_index
 from seeft_normalize.availability import apply_shift_absences, normalize_availability
-from seeft_normalize.persons import _parse_affiliations, _parse_roles
+from seeft_normalize.persons import _parse_affiliations, _parse_roles, role_pattern
 from seeft_normalize.schema import Assignment, Availability, Person, Task
+from seeft_normalize.source import Issues, load_format
+
+ROLES = role_pattern(["総務局", "渉外局"])
 
 
 def parse(dept=None, remark=None):
-    affiliations, tokens = _parse_affiliations(dept)
-    return affiliations, _parse_roles(remark, tokens)
+    affiliations, tokens = _parse_affiliations(dept, ROLES)
+    return affiliations, _parse_roles(remark, tokens, ROLES, 44)
 
 
 @pytest.mark.parametrize("dept, affiliations, role", [
@@ -69,11 +72,12 @@ def test_duplicate_name_in_scope_is_rejected():
 
 def test_backfill_pads_hour_before_lookup(tmp_path):
     csv = tmp_path / "shift.csv"
-    csv.write_text("注意書き,,\n名前,6:00,10:00\n架空 太郎,不可,\n", encoding="utf-8")
+    times = [f"{h}:{m:02d}" for h in range(6, 24) for m in (0, 15, 30, 45)]
+    csv.write_text(f"注意書き\n名前,{','.join(times)}\n架空 太郎,不可\n", encoding="utf-8")
     person = Person(person_id="P001", name="架空 太郎", bureau="総務局")
     out = normalize_availability(
-        str(tmp_path / "none*.csv"), [person], day_filter="1日目",
-        backfill_names=["架空　太郎"], backfill_shift_csv=str(csv))
+        [], [person], "1日目", load_format(), Issues(),
+        backfill_names=["架空　太郎"], backfill_shift_csv=csv)
     by_slot = {a.slot_id: a.available for a in out}
     assert by_slot["1日目_00"] is False
     assert by_slot["1日目_16"] is True

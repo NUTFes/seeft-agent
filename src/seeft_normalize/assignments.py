@@ -14,57 +14,31 @@ DESIGN.md「ASSIGNMENT(シフトセル)の状態語彙」準拠。
 
 from __future__ import annotations
 
-import re
-
-import pandas as pd
+import difflib
+from pathlib import Path
 
 from .schema import AssignStatus, Assignment
-from .slots import N_SLOTS, TIME_TO_INDEX
-
-# 完全一致で判定する非タスク状態語彙(部分一致だと「休憩所設営」等を誤爆するため)
-_BREAK_EXACT = {"休憩"}
-_STANDBY_EXACT = {"院講待機"}
-# タスクマスタにも同名があるが、セルではタスクではなく状態として扱う語
-STATUS_WORDS = _BREAK_EXACT | _STANDBY_EXACT
-# 明示的な不在を表す既知の語(完全一致)。これ以外のマスタ外セルも unavailable に倒すが、
-# 評価で「申告された不在」と「単なる外部予定」を区別したい場合に参照できる。
-_UNAVAILABLE_EXACT = {"おやすみ", "いない", "不可", "参加不可"}
+from .source import Issues, SourceFormat, Words, clean, match_names, read_table, time_columns
 
 
-def _pad_time(c) -> str:
-    s = str(c).strip()
-    if ":" not in s:
-        return s
-    h, m = s.split(":")
-    return f"{int(h):02d}:{int(m):02d}"
+def _classify(cell: str, task_name_to_id: dict[str, str], words: Words):
+    """セル値 → (status, task_id)。マスタにも状態語彙にもないセルは status が None。
 
-
-def _norm_name(v) -> str:
-    if v is None or pd.isna(v):
-        return ""
-    return re.sub(r"\s+", " ", str(v).replace("\u3000", " ")).strip()
-
-
-def _classify(cell: str, task_name_to_id: dict[str, str]):
-    """セル値 → (status, task_id)。
-
-    状態語彙はタスクマスタ一致より優先するが、誤爆を防ぐため
-    休憩/院講待機は完全一致、不在系は完全一致または既知の不在語のみで判定する。
-    (「休憩所設営」等のタスク名を break に誤分類しないため)
+    状態語彙はタスクマスタ一致より優先するが、「休憩所設営」等のタスク名を
+    break に誤分類しないため、完全一致でだけ判定する。
     """
     s = cell.strip()
     if not s:
         return AssignStatus.unassigned, None
-    if s in _BREAK_EXACT:
+    if s in words.break_:
         return AssignStatus.break_, None
-    if s in _STANDBY_EXACT:
+    if s in words.standby:
         return AssignStatus.standby, None
-    if s in _UNAVAILABLE_EXACT:
+    if s in words.absent:
         return AssignStatus.unavailable, None
     if s in task_name_to_id:
         return AssignStatus.assigned, task_name_to_id[s]
-    # マスタ外かつ状態語彙でもない → 外部予定(バイト/インターン/国名/サークル名等)
-    return AssignStatus.unavailable, None
+    return None, None
 
 
 def build_task_name_index(scope_tasks, all_tasks) -> dict[str, str]:
@@ -84,32 +58,48 @@ def build_task_name_index(scope_tasks, all_tasks) -> dict[str, str]:
     return index
 
 
-def normalize_assignments(shift_csv: str, day: str, people,
-                          scope_tasks, all_tasks) -> list[Assignment]:
-    name2pid = {_norm_name(p.name): p.person_id for p in people}
-    task_name_to_id = build_task_name_index(scope_tasks, all_tasks)
-
-    df = pd.read_csv(shift_csv, skiprows=1, dtype=str)
-    df = df[df["名前"].notna()].reset_index(drop=True)
-    time_cols = [c for c in df.columns if re.match(r"^\d+:\d{2}$", str(c))]
+def normalize_assignments(shift_csv: Path, day: str, people, scope_tasks, all_tasks,
+                          fmt: SourceFormat, issues: Issues) -> list[Assignment]:
+    try:
+        task_name_to_id = build_task_name_index(scope_tasks, all_tasks)
+    except ValueError as e:
+        issues.error(str(e))
+        return []
+    df = read_table(shift_csv, "grid", fmt, issues)
+    if df is None:
+        return []
+    cols = time_columns(df)
+    # 括弧の全角・半角など、表記の揺れだけが違うセルを引くため。名前が衝突するときは引かない
+    task_keys: dict[str, str | None] = {}
+    for n in task_name_to_id:
+        task_keys[clean(n)] = None if clean(n) in task_keys else n
 
     out: list[Assignment] = []
-    for _, row in df.iterrows():
-        pid = name2pid.get(_norm_name(row.get("名前")))
+    for pid, row in zip(match_names(df, people, shift_csv, issues), df.to_dict("records")):
         if pid is None:
             continue
-        for c in time_cols:
-            idx = TIME_TO_INDEX.get(_pad_time(c))
-            if idx is None:
-                continue
-            raw = row[c]
-            cell = "" if pd.isna(raw) else str(raw)
-            status, task_id = _classify(cell, task_name_to_id)
+        for c, idx in cols.items():
+            cell = str(row[c] or "").strip()
+            status, task_id = _classify(cell, task_name_to_id, fmt.words)
+            if status is None and (same := task_keys.get(clean(cell))):
+                status, task_id = AssignStatus.assigned, task_name_to_id[same]
+                issues.note("シフトのセルとタスク名で、全角・半角か空白だけが違う。同じタスクとみなす",
+                            f"{cell} → {same}")
+            if status is None:
+                # 外部予定(バイト・サークル名など)とみなす。タスク名の書き間違いもここに来る
+                status = AssignStatus.unavailable
+                if all_tasks:
+                    near = difflib.get_close_matches(clean(cell), task_keys, n=1, cutoff=0.8)
+                    issues.note(
+                        "シフトのセルがタスク名に似ているが一致しない。書き間違いなら直す"
+                        "(今は不在として扱う)" if near else
+                        "シフトのセルがタスクでも状態の語でもない。外部の予定とみなし、不在として扱う",
+                        f"{cell} → {task_keys[near[0]] or near[0]}?" if near else cell)
             out.append(Assignment(
                 person_id=pid,
                 slot_id=f"{day}_{idx:02d}",
                 task_id=task_id,
                 status=status,
-                raw=(cell.strip() or None),
+                raw=(cell or None),
             ))
     return out

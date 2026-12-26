@@ -17,6 +17,7 @@ class EvalContext:
     def __init__(self, schema: IntermediateSchema, assignments: Iterable[Assignment]):
         self.people = {p.person_id: p for p in schema.people}
         self.tasks = {t.task_id: t for t in schema.tasks}
+        self.status_words = schema.status_words
         self.slots = {s.slot_id: s for s in sorted(schema.slots, key=lambda s: s.index)}
         self.unavailable = {(a.person_id, a.slot_id): a.reason
                             for a in schema.availability if not a.available}

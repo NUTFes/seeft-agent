@@ -14,7 +14,6 @@ from itertools import groupby, pairwise
 import pandas as pd
 from pydantic import BaseModel
 
-from seeft_normalize.assignments import STATUS_WORDS
 from seeft_normalize.schema import (
     AssignStatus, Assignment, Constraint, Hardness, IntermediateSchema, Task)
 
@@ -87,7 +86,7 @@ def _staff_opt(ctx: EvalContext, params: dict) -> tuple[float, int]:
     """S2: タスク × 稼働コマごとに、配置人数が適性人数に近いほど高い。"""
     scores = []
     for t in ctx.tasks.values():
-        if not t.opt_staff or t.name in STATUS_WORDS:
+        if not t.opt_staff or t.name in ctx.status_words:
             continue
         for sid in ctx.active_slots(t):
             n = len(ctx.members.get((t.task_id, sid), ()))

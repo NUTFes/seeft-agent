@@ -60,6 +60,13 @@ def test_report_compares_with_reference():
     assert "hard違反: 3件(参照 2件、差 +1)" in format_report(r)
 
 
+def test_report_without_a_reference():
+    r = evaluate(make_schema(), cells("PP"))
+    assert r.reference_hard_counts is None and r.fidelity.cell_match is None
+    text = format_report(r)
+    assert "参照シフトなし" in text and "差" not in text
+
+
 def test_soft_is_parenthesized_only_when_infeasible():
     ok = make_schema("P")
     ng = make_schema("P", start_time="06:00", end_time="06:15", min_staff=1)

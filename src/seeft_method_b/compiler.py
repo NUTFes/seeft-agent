@@ -30,7 +30,6 @@ from math import ceil
 from ortools.sat.python import cp_model
 
 from seeft_eval.context import EvalContext
-from seeft_normalize.assignments import STATUS_WORDS
 from seeft_normalize.schema import Constraint, IntermediateSchema
 
 SCALE = 1000  # soft の点を整数にする倍率
@@ -175,7 +174,7 @@ def plan_headcount(schema: IntermediateSchema, constraints: Iterable[Constraint]
             by_task[c.params["task_id"]].append(c)
     # 「休憩」などはタスクではなく状態として扱う
     active = {t.task_id: set(ctx.active_slots(t)) for t in schema.tasks
-              if t.name not in STATUS_WORDS}
+              if t.name not in schema.status_words}
 
     plan = HeadcountPlan(counts={}, shortages=0, shortage_bound=0, soft_optimal=True, seconds=0)
     for sid in ctx.slots:

@@ -12,13 +12,14 @@ DESIGN.md「正規化ルール / TASK」「人数列(min/opt/max)の数値化」
 from __future__ import annotations
 
 import re
+from pathlib import Path
 
 import pandas as pd
 
 from .schema import Task
+from .source import Issues, SourceFormat, StaffWords, clean, pad_time, read_table
 
-_LEVEL_RE = re.compile(r"レベル\s*(\d+)")
-_WEATHER_TOKENS = ["晴れ", "雨"]
+_LEVEL_RE = re.compile(r"(?:レベル|^Lv\.?|^)\s*(\d+)", re.IGNORECASE)
 
 
 def build_capacity_dict(people) -> dict[str, int]:
@@ -33,33 +34,18 @@ def build_capacity_dict(people) -> dict[str, int]:
     return cap
 
 
-def _zero_pad_time(v) -> str | None:
-    if v is None or pd.isna(v):
-        return None
-    s = str(v).strip()
-    if not s or ":" not in s:
-        return None
-    h, m = s.split(":")
-    return f"{int(h):02d}:{int(m):02d}"
-
-
 def _level(v) -> int | None:
-    if v is None or pd.isna(v):
-        return None
-    m = _LEVEL_RE.search(str(v))
+    m = _LEVEL_RE.search(clean(v))
     return int(m.group(1)) if m else None
 
 
-def _weather(v) -> list[str]:
-    if v is None or pd.isna(v):
-        return ["晴れ", "雨"]  # 空は両対応
-    s = str(v)
-    out = [w for w in _WEATHER_TOKENS if w in s]
-    # 元データの順序ではなく [晴れ,雨] の正準順に揃える
-    return out or ["晴れ", "雨"]
+def _count(v) -> int | None:
+    """「5」「5人」「5名」を数にする。"""
+    m = re.fullmatch(r"(\d+)(?:\.0)?\s*[人名]?", clean(v))
+    return int(m.group(1)) if m else None
 
 
-def _resolve_staff(raw, role: str, owner_bureau, cap: dict[str, int],
+def _resolve_staff(raw, role: str, owner_bureau, cap: dict[str, int], words: StaffWords,
                    opt_fallback=None, explicit_max=None):
     """人数1セルを int へ解決。role は 'min'/'opt'/'max'。
 
@@ -70,51 +56,73 @@ def _resolve_staff(raw, role: str, owner_bureau, cap: dict[str, int],
     """
     if raw is None or pd.isna(raw):
         return None
-    s = str(raw).strip()
-    if re.fullmatch(r"\d+", s):
-        return int(s)
-    low = s.lower()
+    if (n := _count(raw)) is not None:
+        return n
+    s = clean(raw).lower()
+    said = lambda names: s in {clean(w).lower() for w in names}
     bureau_cap = cap.get(owner_bureau, cap.get("_ALL_", 0))
-    if low == "maximum":  # 総動員系
+    if said(words.maximum):  # 総動員系
         upper = max(bureau_cap, explicit_max or 0)
         if role == "max":
             return upper
         if role == "min":
             return opt_fallback if opt_fallback is not None else upper
         return upper  # opt
-    if s == "気合い":  # 財務局: 人数制約なし
+    if said(words.effort):  # 財務局: 人数制約なし
         if role == "min":
             return opt_fallback or 1
         if role == "max":
             return bureau_cap  # 実装上は局人数を上限とする
         return opt_fallback
-    if s == "全員":  # 全体集合: min=opt=max=母集団
+    if said(words.everyone):  # 全体集合: min=opt=max=母集団
         return bureau_cap
     return None  # 未知の非数値
 
 
-def normalize_tasks(tasks_csv: str, people) -> list[Task]:
+def normalize_tasks(tasks_csv: Path, people, fmt: SourceFormat, issues: Issues) -> list[Task]:
+    df = read_table(tasks_csv, "tasks", fmt, issues)
+    if df is None:
+        return []
     cap = build_capacity_dict(people)
-    df = pd.read_csv(tasks_csv, skiprows=1, dtype=str)
-    df = df[df["シフト名"].notna()].reset_index(drop=True)
+    owners = set(cap) | set(fmt.cross_bureaus)
+    days = {clean(d): d for d in fmt.days}
+    label = {key: names[0] for key, names in fmt.columns["tasks"].items()}
 
     tasks: list[Task] = []
     for i, row in df.iterrows():
-        owner = (str(row["管轄局"]).strip() if pd.notna(row.get("管轄局")) else None)
-        # 同一タスク内の明示数値(min/opt)の最大。Maximum解決の下限保証に使う
-        explicit_vals = []
-        for c in ("最低人数", "適性人数", "最大人数"):
-            v = row.get(c)
-            if pd.notna(v) and re.fullmatch(r"\d+", str(v).strip()):
-                explicit_vals.append(int(str(v).strip()))
-        explicit_max = max(explicit_vals) if explicit_vals else 0
+        name = str(row["name"]).strip()
 
-        opt_v = row.get("適性人数")
-        opt = _resolve_staff(opt_v, "opt", owner, cap, explicit_max=explicit_max)
-        min_v = _resolve_staff(row.get("最低人数"), "min", owner, cap,
-                               opt_fallback=opt, explicit_max=explicit_max)
-        max_v = _resolve_staff(row.get("最大人数"), "max", owner, cap,
-                               opt_fallback=opt, explicit_max=explicit_max)
+        def read(key: str, parse):
+            """空欄は None。書いてあるのに読めない値は、空欄として扱って知らせる。"""
+            raw = row.get(key)
+            value = parse(raw) if clean(raw) else None
+            # 適性人数の「気合い」は、人数を決めないという意味なので空欄でよい
+            if clean(raw) and value is None and not (
+                    key == "opt_staff" and clean(raw) in fmt.staff_words.effort):
+                issues.note(f"全タスクの「{label[key]}」に読めない値。空欄として扱う",
+                            f"{clean(raw)}({name})")
+            return value
+
+        text = lambda key: str(row[key]).strip() if clean(row.get(key)) else None
+        day = days.get(clean(row["day"]))
+        if clean(row["day"]) and day is None:
+            # 日が分からないタスクは、どの日を作っても抜け落ちてしまう
+            issues.error(f"全タスクの「{label['day']}」が、知っている日({'・'.join(fmt.days)})でない: "
+                         f"{clean(row['day'])}({name})")
+        owner = text("owner")
+        if people and owner and owner not in owners:
+            issues.note("全タスクの管轄が名簿の局にない。担当できる人がいない扱いになる",
+                        f"{owner}({name})")
+
+        cells = {k: row.get(f"{k}_staff") for k in ("min", "opt", "max")}
+        # 同一タスク内の明示数値の最大。Maximum解決の下限保証に使う
+        explicit_max = max((n for v in cells.values() if (n := _count(v)) is not None), default=0)
+        opt = read("opt_staff", lambda v: _resolve_staff(
+            v, "opt", owner, cap, fmt.staff_words, explicit_max=explicit_max))
+        min_v = read("min_staff", lambda v: _resolve_staff(
+            v, "min", owner, cap, fmt.staff_words, opt, explicit_max))
+        max_v = read("max_staff", lambda v: _resolve_staff(
+            v, "max", owner, cap, fmt.staff_words, opt, explicit_max))
         # 空の補完: min空→opt, max空→opt or min
         if min_v is None:
             min_v = opt
@@ -136,26 +144,24 @@ def normalize_tasks(tasks_csv: str, people) -> list[Task]:
 
         task = Task(
             task_id=f"T{i + 1:03d}",
-            name=str(row["シフト名"]).strip(),
+            name=name,
             owner_bureau=owner,
-            is_cross_bureau=(owner in {"執行部", "実行委員"}),
-            level=_level(row.get("レベル")),
-            weather=_weather(row.get("天気")),
-            day=(str(row["日付"]).strip() if pd.notna(row.get("日付")) else None),
-            start_time=_zero_pad_time(row.get("開始時間")),
-            end_time=_zero_pad_time(row.get("終了時間")),
+            is_cross_bureau=(owner in fmt.cross_bureaus),
+            level=read("level", _level),
+            # 空欄は全天候。並び順は元データではなく設定の順に揃える
+            weather=read("weather", lambda v: [w for w in fmt.weathers if w in clean(v)] or None)
+            or list(fmt.weathers),
+            day=day,
+            start_time=read("start", pad_time),
+            end_time=read("end", pad_time),
             min_staff=min_v,
             opt_staff=opt,
             max_staff=max_v,
-            staff_raw={
-                "min": (None if pd.isna(row.get("最低人数")) else str(row.get("最低人数"))),
-                "opt": (None if pd.isna(opt_v) else str(opt_v)),
-                "max": (None if pd.isna(row.get("最大人数")) else str(row.get("最大人数"))),
-                "fixed": fixed,
-            },
-            meet_place=(str(row["集合場所"]).strip() if pd.notna(row.get("集合場所")) else None),
-            work_place=(str(row["作業場所"]).strip() if pd.notna(row.get("作業場所")) else None),
-            remark_raw=(str(row["備考"]).strip() if pd.notna(row.get("備考")) else None),
+            staff_raw={**{k: (None if pd.isna(v) else str(v)) for k, v in cells.items()},
+                       "fixed": fixed},
+            meet_place=text("meet_place"),
+            work_place=text("work_place"),
+            remark_raw=text("remark"),
         )
         tasks.append(task)
     return tasks

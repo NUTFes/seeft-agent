@@ -251,6 +251,8 @@ def main() -> None:
     schema = IntermediateSchema.model_validate_json(Path(args.schema).read_text(encoding="utf-8"))
     if args.fixes:
         schema = apply_fixes(schema, load_fixes(args.fixes))
+    if args.past and not schema.assignments:
+        ap.error("中間スキーマに過去のシフトが入っていないので、--past は使えない")
     findings = diagnose(schema, use_past=args.past)
     text = to_markdown(findings)
     if args.out:

@@ -16,7 +16,6 @@ from collections.abc import Callable, Iterable
 
 from pydantic import BaseModel
 
-from seeft_normalize.assignments import STATUS_WORDS
 from seeft_normalize.schema import Assignment, Constraint, Hardness, IntermediateSchema
 
 from .context import EvalContext
@@ -118,7 +117,7 @@ def build_hard_constraints(schema: IntermediateSchema) -> list[Constraint]:
     out = [hard("H1", "uniqueness"), hard("H2", "availability")]
     for t in schema.tasks:
         # 「休憩」「院講待機」はマスタにもあるが、セルは break/standby になるので配置人数は常に0
-        if t.name in STATUS_WORDS:
+        if t.name in schema.status_words:
             continue
         if t.min_staff is not None:
             out.append(hard(f"H3:{t.task_id}", "staff_min", task_id=t.task_id, n=t.min_staff))

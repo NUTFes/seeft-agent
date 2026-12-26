@@ -3,7 +3,7 @@
 
 ## 正規化レイヤー
 
-44th のシフト CSV 群を、中間スキーマの JSON に変換します。
+シフトの CSV 群を、中間スキーマの JSON に変換します。既定の書式は 44th です。
 
 ```bash
 uv sync
@@ -12,6 +12,30 @@ uv run pytest
 ```
 
 出力先は `out/` です。
+
+### 別の年のデータを読む
+
+年ごとに別のフォルダへ CSV を置き、まず `--check` で読めるかを確かめます。
+書式の違いは一度にまとめて表示されます。`✗` は直すまで読めない問題、`⚠` は確認が必要な点です。
+
+```bash
+uv run python -m seeft_normalize.pipeline --data ./docs/45th --edition 45 --day 1日目 --check
+```
+
+列名やファイル名が違うときは、同じフォルダの `format.yaml` に違うところだけを書きます。
+書ける項目は `src/seeft_normalize/source_format.yaml` にあります。
+
+```yaml
+edition: 45
+columns:
+  roster: { name: 氏名, bureau: 所属 }
+  tasks: { min_staff: 必要人数 }
+words:
+  present: [○, 就寝]   # 希望に書かれていても出勤できる語
+```
+
+必要なのは名簿・全タスク・希望の3種類です。組み終わったシフトは、なくても読めます。
+希望は「空欄 = 出勤できる」と読むので、逆の年には使えません。
 
 ## ルールの診断
 

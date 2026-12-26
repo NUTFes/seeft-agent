@@ -122,6 +122,9 @@ class Constraint(BaseModel):
     params: dict = Field(default_factory=dict)
 
 
+STATUS_WORDS = frozenset({"休憩", "院講待機"})  # meta に指定がないときの既定
+
+
 class IntermediateSchema(BaseModel):
     """正規化レイヤーの最終成果物。両方式の共通入口。"""
     people: list[Person] = Field(default_factory=list)
@@ -131,6 +134,11 @@ class IntermediateSchema(BaseModel):
     assignments: list[Assignment] = Field(default_factory=list)
     constraints: list[Constraint] = Field(default_factory=list)
     meta: dict = Field(default_factory=dict)
+
+    @property
+    def status_words(self) -> set[str]:
+        """タスクマスタにもあるが、タスクではなく状態(休憩・待機)として扱う語。"""
+        return set(self.meta.get("status_words", STATUS_WORDS))
 
     def without_reference(self) -> "IntermediateSchema":
         """参照シフトを除いた、方式A/Bへの入力。答えが見えた状態で解かせないため。"""
