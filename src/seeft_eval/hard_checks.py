@@ -152,7 +152,7 @@ def build_hard_constraints(schema: IntermediateSchema) -> list[Constraint]:
             # 人数の欄は「1」などの仮の値なので使わない。0名は「この食事はない」という回答
             if t.max_staff != 0:
                 out.append(hard(f"H8:{t.task_id}", "meal", task_id=t.task_id,
-                                slots=schema.meal_slots))
+                                slots=schema.meal_slots(t)))
             continue
         if t.min_staff is not None:
             out.append(hard(f"H3:{t.task_id}", "staff_min", task_id=t.task_id, n=t.min_staff))

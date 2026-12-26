@@ -32,10 +32,13 @@ KEEP, CHANGE, DROP = "今のままでよい", "変える", "この業務はや�
 LEVELS = {1: "誰でもよい", 2: "担当局1人+他局", 3: "担当局の人だけ"}
 ANSWER, MEMO, KEY = "回答", "メモ(理由など)", "整理番号(消さない)"
 FIELDS = {"min_staff": "最低人数", "opt_staff": "適性人数", "max_staff": "最大人数",
-          "start_time": "開始", "end_time": "終了", "level": "入れる人", "owner_bureau": "管轄"}
+          "start_time": "開始", "end_time": "終了", "level": "入れる人", "owner_bureau": "管轄",
+          "meal_slots": "食事の長さ"}
 STAFF = ("min_staff", "opt_staff", "max_staff")
 HEADER = ["業務", "確認したいこと", "今の値", ANSWER, *FIELDS.values(), MEMO, KEY]
-WIDTHS = [26, 52, 24, 18, 9, 9, 9, 8, 8, 17, 11, 30, 11]
+WIDTHS = [26, 52, 24, 18, 9, 9, 9, 8, 8, 17, 11, 11, 30, 11]
+MEAL_COLUMN = FIELDS["meal_slots"]  # 食事の質問があるシートだけに付ける列
+MEAL_CHOICES = [15, 30, 45, 60, 90, 120]  # 選択肢(分)
 NO_TASK = "-"   # 業務に結び付かない質問の整理番号。答えはメモに書いてもらう
 
 _FONT = "Yu Gothic"  # Excel の Windows・Mac 両方にある日本語フォント
@@ -142,11 +145,17 @@ def build_rows(schema: IntermediateSchema, findings: list[Finding]) -> dict[str,
             for tab in sorted(tabs, key=lambda x: (x != ALL_TAB, x))}
 
 
+def _minutes(n: int) -> str:
+    return (f"{n // 60}時間" if n >= 60 else "") + (f"{n % 60}分" if n % 60 or not n else "")
+
+
 def _show(key: str, value) -> str:
     if value is None:
         return "空欄"
     if key in STAFF:
         return f"{value}名"
+    if key == "meal_slots":
+        return _minutes(value * 15)
     return LEVELS.get(value, str(value)) if key == "level" else str(value)
 
 
@@ -158,9 +167,13 @@ def _describe(to: dict) -> str:
     return "、".join(f"{FIELDS[k]}を{_show(k, v)}に変更" for k, v in to.items())
 
 
-def _now(t: Task) -> str:
+def _now(t: Task, schema: IntermediateSchema) -> str:
+    when = f"{t.start_time or '空欄'}〜{t.end_time or '空欄'}"
+    if schema.is_meal(t):  # 人数と入れる人の欄は使わない
+        return "\n".join([when, f"1人{_show('meal_slots', schema.meal_slots(t))}",
+                          f"管轄: {_show('owner_bureau', t.owner_bureau)}"])
     return "\n".join([
-        f"{t.start_time or '空欄'}〜{t.end_time or '空欄'}",
+        when,
         "最低{} 適性{} 最大{}".format(*("空欄" if getattr(t, k) is None else getattr(t, k)
                                     for k in STAFF)),
         f"入れる人: {_show('level', t.level)}", f"管轄: {_show('owner_bureau', t.owner_bureau)}"])
@@ -177,7 +190,7 @@ def write_sheet(path: str | Path, schema: IntermediateSchema,
     wb = Workbook()
     wb.remove(wb.active)
     for name, tab in tabs.items():
-        _write_tab(wb.create_sheet(re.sub(r"[\\/*?:\[\]]", "_", name)[:31]), name, tab, label, owners)
+        _write_tab(wb.create_sheet(re.sub(r"[\\/*?:\[\]]", "_", name)[:31]), name, tab, schema, label, owners)
     if not tabs:
         wb.create_sheet("質問なし")["A1"] = "確認が必要な点は見つからなかった"
     wb.save(path)
@@ -190,8 +203,12 @@ def _lines(text: str, width: int) -> int:
     return sum(max(1, -(-size(x) // (width - 2))) for x in text.split("\n"))
 
 
-def _write_tab(ws, name: str, tab: Tab, label: str, owners: list[str]) -> None:
+def _write_tab(ws, name: str, tab: Tab, schema: IntermediateSchema, label: str,
+               owners: list[str]) -> None:
     rows = tab.rows
+    columns = [(h, w) for h, w in zip(HEADER, WIDTHS)
+               if h != MEAL_COLUMN or any("meal_slots" in r.fields for r in rows)]
+    header = [h for h, _ in columns]
     ws["A1"] = f"{name} ルールの確認票" + (f"({label})" if label else "")
     ws["A1"].font = Font(name=_FONT, bold=True, size=14)
     notes = [
@@ -206,7 +223,7 @@ def _write_tab(ws, name: str, tab: Tab, label: str, owners: list[str]) -> None:
     for i, text in enumerate(notes, start=2):
         ws.cell(i, 1, text or None).font = Font(name=_FONT, size=10, bold=text.startswith(("人が", "不足")))
     top = len(notes) + 3
-    for c, (name, width) in enumerate(zip(HEADER, WIDTHS), start=1):
+    for c, (name, width) in enumerate(columns, start=1):
         cell = ws.cell(top, c, name)
         cell.font, cell.fill, cell.border = Font(name=_FONT, bold=True, size=10), _HEAD, _LINE
         cell.alignment = Alignment(wrap_text=True, vertical="center")
@@ -217,28 +234,31 @@ def _write_tab(ws, name: str, tab: Tab, label: str, owners: list[str]) -> None:
     asked = {name: key for key, name in FIELDS.items()}
     for r, row in enumerate(rows, start=top + 1):
         text = row.text
-        values = {"業務": row.title, "確認したいこと": text, "今の値": _now(row.task) if row.task else "",
+        values = {"業務": row.title, "確認したいこと": text, "今の値": _now(row.task, schema) if row.task else "",
                   KEY: row.task.task_id if row.task else NO_TASK}
-        for c, name in enumerate(HEADER, start=1):
+        for c, name in enumerate(header, start=1):
             cell = ws.cell(r, c, values.get(name))
             if name in values:
                 cell.data_type = "s"  # 「=」で始まる名前を数式にしない
             cell.font, cell.border = Font(name=_FONT, size=10), _LINE
             cell.alignment = Alignment(wrap_text=True, vertical="top")
-            if name in (FIELDS["start_time"], FIELDS["end_time"]):
+            if name in (FIELDS["start_time"], FIELDS["end_time"], MEAL_COLUMN):
                 cell.number_format = "@"  # 9:00 を時刻の数値に変えさせない
             wanted = asked.get(name) in row.fields or name == (ANSWER if row.task else MEMO)
             if wanted:
                 cell.fill = _ASK
         ws.row_dimensions[r].height = 14 * max(
-            _lines(str(values.get(name, "")), width) for name, width in zip(HEADER, WIDTHS)) + 4
+            _lines(str(values.get(name, "")), width) for name, width in columns) + 4
 
     if rows:
         for name, choices in [(ANSWER, [KEEP, CHANGE, DROP]), (FIELDS["level"], LEVELS.values()),
-                              (FIELDS["owner_bureau"], owners)]:
+                              (FIELDS["owner_bureau"], owners),
+                              (MEAL_COLUMN, map(_minutes, MEAL_CHOICES))]:
+            if name not in header:
+                continue
             dv = DataValidation(type="list", formula1=f'"{",".join(choices)}"', allow_blank=True)
             ws.add_data_validation(dv)
-            letter = ws.cell(top, HEADER.index(name) + 1).column_letter
+            letter = ws.cell(top, header.index(name) + 1).column_letter
             dv.add(f"{letter}{top + 1}:{letter}{top + len(rows)}")
     ws.page_setup.orientation, ws.page_setup.fitToHeight = "landscape", 0
     ws.sheet_properties.pageSetUpPr.fitToPage = True
@@ -285,6 +305,25 @@ def _read_count(v) -> int | None:
     return int(m[1]) if m else None
 
 
+def _read_length(v) -> int | None:
+    """「30分」「1時間」「1時間半」「1:30」「60」をコマ数にする。15分単位でなければ読めない扱い。"""
+    if isinstance(v, (time, datetime)):
+        minutes = v.hour * 60 + v.minute
+    elif isinstance(v, timedelta):
+        minutes = round(v.total_seconds() / 60)
+    else:
+        s = clean(v).replace(" ", "")
+        if m := re.fullmatch(r"(\d+):(\d\d)", s):
+            minutes = int(m[1]) * 60 + int(m[2])
+        elif m := re.fullmatch(r"(\d+(?:\.\d+)?)時間(?:(半)|(\d+)分)?", s):
+            minutes = float(m[1]) * 60 + (30 if m[2] else int(m[3] or 0))
+        elif m := re.fullmatch(r"(\d+)(?:\.0)?分?", s):
+            minutes = int(m[1])
+        else:
+            return None
+    return int(minutes // 15) if minutes > 0 and minutes % 15 == 0 else None
+
+
 def _read_level(v) -> int | None:
     s = clean(v).replace(" ", "")
     by_label = {clean(name).replace(" ", ""): n for n, name in LEVELS.items()}
@@ -310,10 +349,10 @@ def _align_staff(t: Task, given: dict) -> tuple[dict, list[str]]:
                                 for k, v in moved.items()]
 
 
-def _read_row(cells: dict, t: Task, owners: set[str]) -> tuple[dict | None, list[str], list[str]]:
+def _read_row(cells: dict, t: Task, owners: set[str], is_meal: bool) -> tuple[dict | None, list[str], list[str]]:
     """1行の回答。(変更, 合わせた人数, 誤り) を返す。未回答なら変更は None。"""
     parsers = {**dict.fromkeys(STAFF, _read_count), "start_time": _read_time,
-               "end_time": _read_time, "level": _read_level,
+               "end_time": _read_time, "level": _read_level, "meal_slots": _read_length,
                "owner_bureau": lambda v: clean(v) if clean(v) in owners else None}
     given, errors = {}, []
     for key, parse in parsers.items():
@@ -323,6 +362,8 @@ def _read_row(cells: dict, t: Task, owners: set[str]) -> tuple[dict | None, list
         given[key] = parse(raw)
         if given[key] is None:
             errors.append(f"「{FIELDS[key]}」が読めない: {clean(raw)}")
+    if "meal_slots" in given and not is_meal:
+        errors.append(f"食事ではない業務なのに、「{MEAL_COLUMN}」が書かれている")
     answer = clean(cells.get(ANSWER))
     if answer and answer not in (KEEP, CHANGE, DROP):
         errors.append(f"「{ANSWER}」が選択肢にない: {answer}")
@@ -366,11 +407,11 @@ def read_answers(paths, schema: IntermediateSchema) -> Answers:
                 continue
             found = True
             header = [clean(c) for c in table[top]]
-            if lost := [h for h in HEADER if clean(h) not in header]:
+            if lost := [h for h in HEADER if clean(h) not in header and h != MEAL_COLUMN]:
                 errors.append(f"{path.name}「{ws.title}」: 列がない: {'、'.join(lost)}")
                 continue
             for n, values in enumerate(table[top + 1:], start=top + 2):
-                cells = {h: values[header.index(clean(h))] for h in HEADER}
+                cells = {h: values[header.index(clean(h))] for h in HEADER if clean(h) in header}
                 where = f"{path.name}「{ws.title}」{n}行目"
                 key, name, memo = clean(cells[KEY]), clean(cells["業務"]), clean(cells[MEMO])
                 if not any(clean(v) for v in values):
@@ -385,7 +426,7 @@ def read_answers(paths, schema: IntermediateSchema) -> Answers:
                     errors.append(f"{where}: 業務「{name}」と{KEY}「{key}」が、このデータの業務と合わない")
                     continue
                 asked.setdefault(key, ws.title)
-                changes, moved, wrong = _read_row(cells, t, owners)
+                changes, moved, wrong = _read_row(cells, t, owners, schema.is_meal(t))
                 errors += [f"{where}({name}): {w}" for w in wrong]
                 if memo:
                     notes.append(f"{ws.title}「{name}」: {memo}")

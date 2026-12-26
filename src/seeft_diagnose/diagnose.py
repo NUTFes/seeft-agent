@@ -149,29 +149,32 @@ def _meals(schema: IntermediateSchema) -> list[Finding]:
     """食事の登録。人数の欄は使わず、出勤者全員が取るとみなすので、それでよいかを聞く。"""
     ctx = EvalContext(schema, [])
     answers = last_answers(schema)
-    minutes = schema.meal_slots * 15
     out = []
     for t in schema.tasks:
         if not schema.is_meal(t) or t.max_staff == 0 or answers.get(t.task_id) == {}:
             continue
-        n, facts = len(ctx.active_slots(t)), []
+        n, need, facts = len(ctx.active_slots(t)), schema.meal_slots(t), []
         if not n:
             facts.append("開始か終了の時刻が空欄か、逆になっている。このままだと、誰にも食事の時間がない")
         elif n > MEAL_WINDOW:
             facts.append(f"食事の時間帯が{t.start_time}〜{t.end_time}の{n / 4:g}時間ある。"
                          "書き間違いではないか。このままだと、この間のいつ食べてもよいとみなす")
-        elif n < 2 * schema.meal_slots:
-            facts.append(f"食事の時間帯が{n * 15}分しかない。交代で食べられないので、"
+        elif n < need:
+            facts.append(f"食事の時間帯({n * 15}分)が、1人分の長さ({need * 15}分)より短い。"
+                         "このままだと、誰にも食事の時間がない")
+        elif n < 2 * need:
+            facts.append(f"食事の時間帯が{n * 15}分、1人分が{need * 15}分なので、交代で食べられない。"
                          "その間はほとんどの業務が止まる")
         if t.task_id not in answers:
             facts.append(f"人数の欄(最大{'空欄' if t.max_staff is None else f'{t.max_staff}名'})は使わず、"
-                         f"この時間帯に出勤している人全員が、1人{minutes}分ずつ取るとみなす")
+                         f"この時間帯に出勤している人全員が、1人{need * 15}分ずつ取るとみなす")
         if facts:
             out.append(Finding(
                 kind="missing", ask=t.owner_bureau or ALL, title=_label(t), facts=facts,
-                question="これでよければ「今のままでよい」、時間帯が違えば正しい時刻、"
+                question="これでよければ「今のままでよい」、時間帯や1人分の長さが違えば正しい値、"
                          "この食事がなければ「この業務はやらない」と答えてください。",
-                task_ids=[t.task_id], fields=["start_time", "end_time"], size=len(facts)))
+                task_ids=[t.task_id], fields=["start_time", "end_time", "meal_slots"],
+                size=len(facts)))
     return out
 
 

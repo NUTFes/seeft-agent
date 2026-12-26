@@ -89,6 +89,7 @@ class Task(BaseModel):
     staff_raw: dict = Field(default_factory=dict)  # 元の min/opt/max 生値を保持
     meet_place: Optional[str] = None
     work_place: Optional[str] = None
+    meal_slots: Optional[int] = None  # 食事だけ。1人が使うコマ数(None = 全体の既定)
     remark_raw: Optional[str] = None
 
 
@@ -153,9 +154,9 @@ class IntermediateSchema(BaseModel):
         name = re.sub(r"\s*[((][^()()]*[))]\s*$", "", task.name).strip()
         return name.endswith(tuple(self.meta.get("meal_words", MEAL_WORDS)))
 
-    @property
-    def meal_slots(self) -> int:
-        return self.meta.get("meal_slots", MEAL_SLOTS)
+    def meal_slots(self, task: Task) -> int:
+        """その食事に1人が使うコマ数。"""
+        return task.meal_slots or self.meta.get("meal_slots", MEAL_SLOTS)
 
     def without_reference(self) -> "IntermediateSchema":
         """参照シフトを除いた、方式A/Bへの入力。答えが見えた状態で解かせないため。"""

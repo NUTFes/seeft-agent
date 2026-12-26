@@ -29,6 +29,7 @@ class Fix(BaseModel):
     owner_bureau: str | None = None
     start_time: str | None = Field(default=None, pattern=r"^\d{2}:\d{2}$")
     end_time: str | None = Field(default=None, pattern=r"^\d{2}:\d{2}$")
+    meal_slots: int | None = Field(default=None, ge=1)  # 食事の長さ(1コマ = 15分)
 
 
 def cross_bureaus(schema: IntermediateSchema) -> set[str]:
@@ -62,6 +63,8 @@ def apply_fixes(schema: IntermediateSchema, fixes: list[Fix]) -> IntermediateSch
         if not f.keep and not changes:
             raise ValueError(f"{f.task_id}: 変更する項目がない")
         t = tasks[f.task_id]
+        if f.meal_slots and not schema.is_meal(t):
+            raise ValueError(f"{f.task_id}: 食事ではないのに、食事の長さがある")
         new = t.model_copy(update=changes)
         staff = [x for x in (new.min_staff, new.opt_staff, new.max_staff) if x is not None]
         if staff != sorted(staff):

@@ -188,7 +188,7 @@ def test_44th_day1(schema):
 
 
 @pytest.mark.parametrize("end, word", [
-    ("07:00", None), ("06:30", "30分しかない"), ("18:00", "12時間ある"), ("05:00", "逆になっている")])
+    ("07:00", None), ("06:30", "交代で食べられない"), ("06:15", "より短い"), ("18:00", "12時間ある"), ("05:00", "逆になっている")])
 def test_meal_registration_is_confirmed_once(end, word):
     s = make_schema(dict(task_id="M", name="朝 食事", opt_staff=1, max_staff=1,
                          end_time=end))

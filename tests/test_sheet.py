@@ -8,10 +8,11 @@ from openpyxl import Workbook, load_workbook
 from seeft_diagnose.diagnose import diagnose
 from seeft_diagnose.fixes import Fix, apply_fixes
 from seeft_diagnose.sheet import (
-    ALL_TAB, ANSWER, CHANGE, DROP, HEADER, KEEP, KEY, MEMO, AnswerError, build_rows,
+    ALL_TAB, ANSWER, CHANGE, DROP, KEEP, KEY, MEMO, AnswerError, build_rows,
     read_answers, write_sheet)
 from seeft_eval.hard_checks import build_hard_constraints
 from seeft_method_b.compiler import plan_headcount
+from seeft_method_b.run import generate_shift
 from test_diagnose import SLOTS, make_schema
 
 
@@ -33,9 +34,10 @@ def fill(path, answers, out=None):
     """整理番号 → {列: 値} を書き込む。"""
     wb = load_workbook(path)
     for ws in wb:
+        header = next(r for r in ws.iter_rows(values_only=True) if KEY in r)
         for row in ws.iter_rows():
-            for name, value in answers.get(row[HEADER.index(KEY)].value, {}).items():
-                row[HEADER.index(name)].value = value
+            for name, value in answers.get(row[header.index(KEY)].value, {}).items():
+                row[header.index(name)].value = value
     wb.save(out or path)
     return out or path
 
@@ -220,6 +222,52 @@ def test_meal_time_can_be_answered(tmp_path):
     s = make_schema(dict(task_id="M", name="夜 食事", opt_staff=1, max_staff=1,
                          start_time="08:30", end_time="21:00"))
     row, = build_rows(s, diagnose(s))["総務局"].rows
-    assert "書き間違い" in row.text and row.fields == {"start_time", "end_time"}
+    assert "書き間違い" in row.text and row.fields == {"start_time", "end_time", "meal_slots"}
     got = answers_of(tmp_path, s, {"M": {"開始": "20:30", "終了": "21:30"}})
     assert diagnose(apply_fixes(s, got.fixes)) == []
+
+
+@pytest.mark.parametrize("written, slots", [
+    ("30分", 2), ("1時間", 4), ("1時間半", 6), ("1時間30分", 6), ("1.5時間", 6), ("６０分", 4),
+    (45, 3), ("1:00", 4), (time(0, 30), 2)])
+def test_meal_length_can_be_answered(tmp_path, written, slots):
+    s = make_schema(dict(task_id="M", name="昼食", opt_staff=1, max_staff=1,
+                         start_time="12:00", end_time="15:00"))
+    got = answers_of(tmp_path, s, {"M": {"食事の長さ": written}})
+    fixed = apply_fixes(s, got.fixes)
+    assert fixed.meal_slots(fixed.tasks[0]) == slots and diagnose(fixed) == []
+    meal, = (c for c in build_hard_constraints(fixed) if c.type == "meal")
+    assert meal.params["slots"] == slots
+    shift, _ = generate_shift(fixed, steps=0)
+    assert sum(a.person_id == "A" and a.task_id == "M" for a in shift) == slots
+
+
+@pytest.mark.parametrize("written", ["20分", "長め", "0分"])
+def test_unreadable_meal_length(tmp_path, written):
+    s = make_schema(dict(task_id="M", name="昼食", opt_staff=1, max_staff=1))
+    with pytest.raises(AnswerError, match="「食事の長さ」が読めない"):
+        answers_of(tmp_path, s, {"M": {"食事の長さ": written}})
+
+
+def test_long_meal_in_a_short_window_is_asked_again(tmp_path):
+    """1時間の昼食を12時台だけで取ると業務が止まる。それでよいかを、前回の回答を添えて聞く。"""
+    s = make_schema(dict(task_id="M", name="昼食", opt_staff=1, max_staff=1,
+                         start_time="12:00", end_time="13:00"))
+    fixed = apply_fixes(s, answers_of(tmp_path, s, {"M": {"食事の長さ": "1時間"}}).fixes)
+    row, = build_rows(fixed, diagnose(fixed))["総務局"].rows
+    assert "前回の回答: 食事の長さを1時間に変更" in row.text and "業務が止まる" in row.text
+    kept = apply_fixes(fixed, [Fix(task_id="M", keep=True, reason="確認")])
+    assert diagnose(kept) == [] and kept.tasks[0].meal_slots == 4
+
+
+def test_meal_column_appears_only_where_needed(tmp_path, schema):
+    schema.tasks.append(make_schema(dict(task_id="M", name="昼食", opt_staff=1, max_staff=1,
+                                         start_time="12:00", end_time="14:00")).tasks[0])
+    q = ask(tmp_path / "q.xlsx", schema)
+    has = {ws.title: any("食事の長さ" in r for r in ws.iter_rows(values_only=True))
+           for ws in load_workbook(q)}
+    assert has == {ALL_TAB: False, "総務局": True}
+    with pytest.raises(AnswerError, match="食事ではない業務"):
+        read_answers([fill(q, {"T": {"食事の長さ": "30分"}})], schema)
+    with pytest.raises(ValueError, match="食事ではない"):
+        apply_fixes(schema, [Fix(task_id="T", meal_slots=2, reason="x")])
