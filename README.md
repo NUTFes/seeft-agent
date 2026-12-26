@@ -13,6 +13,29 @@ uv run pytest
 
 出力先は `out/` です。
 
+## ルールの診断
+
+シフトを組む前に、ルールと人数の矛盾や記入漏れを見つけ、局ごとの質問票にします。
+
+```bash
+uv run python -m seeft_diagnose.diagnose out/intermediate_44th_1日目_晴れ.json --out out/diagnosis.md
+```
+
+`--past` を付けると、中間スキーマに入っている過去のシフトとも比べます。
+委員の回答は JSON に書き、`--fixes` で反映して診断し直します（元の CSV は変わりません）。
+
+```json
+[{ "task_id": "T001", "min_staff": 3, "reason": "担当局に確認" }]
+```
+
+## 方式B（ソルバー）
+
+```bash
+uv run python -m seeft_method_b.run out/intermediate_44th_1日目_晴れ.json --out out/shift.json
+```
+
+個人の割り当ては暫定版で、休憩や移動はまだ考慮しません。
+
 ## 評価レイヤー
 
 シフト表を採点し、hard 違反件数・soft スコア・参照一致度の3つを出します。

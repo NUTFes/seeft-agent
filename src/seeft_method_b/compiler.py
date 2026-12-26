@@ -25,6 +25,7 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
+from math import ceil
 
 from ortools.sat.python import cp_model
 
@@ -49,6 +50,7 @@ class HeadcountPlan:
 class _Model:
     """1コマ分のモデル。"""
     slot_id: str
+    size: int  # 出勤できる人数の合計
     counts: dict[str, dict[str, cp_model.IntVar]] = field(default_factory=dict)  # タスク → 局
     cp: cp_model.CpModel = field(default_factory=cp_model.CpModel)
     shortages: list[cp_model.IntVar] = field(default_factory=list)
@@ -58,7 +60,7 @@ class _Model:
 
     @classmethod
     def create(cls, sid: str, tasks: list[str], capacity: Counter[str]) -> _Model:
-        m = cls(sid)
+        m = cls(sid, sum(capacity.values()))
         for tid in tasks:
             m.counts[tid] = {b: m.cp.new_int_var(0, n, "") for b, n in sorted(capacity.items())}
         for b, n in capacity.items():
@@ -70,10 +72,11 @@ def _staff_min(c: Constraint, m: _Model, row: _Row) -> None:
     n = c.params["n"]
     if n > 0:
         short = m.cp.new_bool_var("")
-        m.cp.add(sum(row.values()) >= n).only_enforce_if(~short)
-        m.shortages.append(short)
         missing = m.cp.new_int_var(0, n, "")
-        m.cp.add(missing >= n - sum(row.values()))
+        # only_enforce_if より線形の式の方が、下限の証明がずっと速い
+        m.cp.add(sum(row.values()) + missing >= n)
+        m.cp.add(missing <= n * short)
+        m.shortages.append(short)
         m.missing.append(missing)
 
 
@@ -103,7 +106,7 @@ def _level_fit(c: Constraint, m: _Model, row: _Row) -> None:
     else:  # L2: 担当局の人がいなければ、ほかの局の人も置かない
         attended = m.cp.new_bool_var("")
         m.cp.add(sum(x for b, x in row.items() if b == owner) >= attended)
-        m.cp.add(others == 0).only_enforce_if(~attended)
+        m.cp.add(others <= m.size * attended)
 
 
 # 1つのタスク × コマについて、制約をモデルに加える
@@ -117,31 +120,49 @@ COMPILERS: dict[str, Callable[[Constraint, _Model, _Row], None]] = {
 ALWAYS_ON = {"uniqueness", "availability"}
 
 
-def _solve(m: _Model, time_limit: float, seed: int) -> tuple[cp_model.CpSolver, int, int, bool]:
+def _solve(m: _Model, time_limit: float, seed: int, plan: HeadcountPlan) -> None:
+    """1コマを解いて plan に加える。"""
     solver = cp_model.CpSolver()
     solver.parameters.num_workers = 1
     solver.parameters.random_seed = seed
     solver.parameters.max_time_in_seconds = time_limit
+    # 既定の設定では、44th の2日目・準備日の一部のコマで下限を証明できなかった
+    solver.parameters.linearization_level = 2
+    solver.parameters.symmetry_level = 0
+    counts = {}
 
     def run() -> int:
+        """解いて、見つかった解を counts に残す。時間切れなら前の段階の解を使い続ける。"""
         status = solver.solve(m.cp)
-        if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+        plan.seconds += solver.wall_time
+        if status in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+            m.cp.clear_hints()
+            for tid, row in m.counts.items():
+                counts[tid] = {b: solver.value(x) for b, x in row.items()}
+                for x in row.values():
+                    m.cp.add_hint(x, solver.value(x))
+        elif status != cp_model.UNKNOWN or not counts:
             raise RuntimeError(f"{m.slot_id}: 解が見つからない({solver.status_name(status)})")
         return status
 
     m.cp.minimize(sum(m.shortages))
     run()
     shortages = sum(solver.boolean_value(x) for x in m.shortages)
-    bound = round(solver.best_objective_bound)
+    plan.shortages += shortages
+    plan.shortage_bound += ceil(solver.best_objective_bound - 1e-6)
     m.cp.add(sum(m.shortages) <= shortages)
+
     m.cp.minimize(sum(m.missing))
-    run()
-    m.cp.add(sum(m.missing) <= sum(solver.value(x) for x in m.missing))
+    if run() != cp_model.UNKNOWN:
+        m.cp.add(sum(m.missing) <= sum(solver.value(x) for x in m.missing))
+
     # 適性人数の宣言がないタスクには、必要以上に人を置かない
     extra = sum(x for tid, row in m.counts.items() if tid not in m.has_target
                 for x in row.values())
     m.cp.maximize(sum(m.rewards) - extra)
-    return solver, shortages, bound, run() == cp_model.OPTIMAL
+    plan.soft_optimal &= run() == cp_model.OPTIMAL
+    for tid, row in counts.items():
+        plan.counts[tid, m.slot_id] = {b: n for b, n in row.items() if n}
 
 
 def plan_headcount(schema: IntermediateSchema, constraints: Iterable[Constraint],
@@ -164,13 +185,6 @@ def plan_headcount(schema: IntermediateSchema, constraints: Iterable[Constraint]
         for tid, row in m.counts.items():
             for c in by_task[tid]:
                 COMPILERS[c.type](c, m, row)
-        if not m.counts:
-            continue
-        solver, shortages, bound, optimal = _solve(m, time_limit, seed)
-        for tid, row in m.counts.items():
-            plan.counts[tid, sid] = {b: n for b, x in row.items() if (n := solver.value(x))}
-        plan.shortages += shortages
-        plan.shortage_bound += bound
-        plan.soft_optimal &= optimal
-        plan.seconds += solver.wall_time
+        if m.counts:
+            _solve(m, time_limit, seed, plan)
     return plan

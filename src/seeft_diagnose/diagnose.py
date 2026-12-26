@@ -1,0 +1,268 @@
+"""ルールの診断。見つけた点を、担当者に聞く質問の形で返す。
+
+    uv run python -m seeft_diagnose.diagnose 中間スキーマJSON
+        [--fixes 修正JSON] [--past] [--out 診断.md]
+
+種類
+- contradiction 矛盾:   誰がどう組んでも最低人数を満たせない。計算で証明できる
+- missing       記入漏れ: 判定に必要な値がない、または値どうしが食い違う
+- tight         余裕なし: 満たせるが、ほぼ全員が働き続けるので休憩を取れない
+- past_gap      実績との差: 過去の実際の配置が最低人数を大きく下回る(--past のときだけ)
+
+見つけられないもの: 矛盾のない誤り。3人で足りる業務に「8人」とあっても、人が余っていれば
+矛盾にならない。past_gap はその手がかりになるが、過去の配置が正しかったとは限らない。
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from collections import defaultdict
+from pathlib import Path
+from statistics import median
+
+from pydantic import BaseModel, Field
+
+from seeft_eval.context import EvalContext
+from seeft_normalize.schema import IntermediateSchema, Task
+from seeft_normalize.slots import N_SLOTS, _index_to_time
+
+from .capacity import ALL, Capacity, ranges
+from .fixes import apply_fixes, load_fixes
+
+TIGHT_RATIO = 0.9   # 出勤可能な人の9割以上が必要なら「余裕なし」
+TIGHT_SLOTS = 8     # それが2時間以上続くとき
+PAST_RATIO = 0.7    # 過去の配置の中央値が、最低人数の7割以下なら聞く
+KINDS = {"contradiction": "矛盾", "missing": "記入漏れ", "tight": "余裕なし",
+         "past_gap": "実績との差"}
+
+
+class Finding(BaseModel):
+    kind: str
+    ask: str                  # 聞く相手(局)
+    title: str
+    facts: list[str]          # 計算の根拠
+    question: str
+    options: list[str] = Field(default_factory=list)  # 直し方の候補と、その効果
+    task_ids: list[str] = Field(default_factory=list)
+    slots: list[str] = Field(default_factory=list)
+    size: int = 0             # 並べ替え用。矛盾では不足の合計(人 × コマ)
+
+
+def _time(i: int) -> str:
+    return "24:00" if i >= N_SLOTS else _index_to_time(i)
+
+
+def _span(r: range) -> str:
+    return f"{_time(r.start)}〜{_time(r.stop)}"
+
+
+def _label(t: Task) -> str:
+    return f"{t.name}({t.task_id})"
+
+
+def _timeline(r: range, lack: list[int]) -> str:
+    """不足人数が同じ区間をまとめて並べる。"""
+    parts, start = [], r.start
+    for i in range(r.start + 1, r.stop + 1):
+        if i == r.stop or lack[i] != lack[start]:
+            parts.append(f"{_span(range(start, i))} {lack[start]}名")
+            start = i
+    return "、".join(parts)
+
+
+def _options(cap: Capacity, group: str, r: range, lack: list[int]) -> list[str]:
+    """1か所だけ直したときに解消するコマ数が多い順に、直し方を3つまで挙げる。"""
+    slack = [h - n for h, n in zip(cap.have[ALL], cap.need(ALL))]
+    found = []  # (解消するコマ数, 動かす人数, 説明)
+    for tid, t in cap.tasks.items():
+        here = [i for i in r if i in cap.active[tid]]
+        use = cap.demand(group, t)
+        if not here or not use:
+            continue
+        if use > 1 and (group == ALL or t.level == 3):
+            # 最低人数を下げる。1人は残す
+            solved = [i for i in here if lack[i] <= use - 1]
+            if solved:
+                cut = max(lack[i] for i in solved)
+                found.append((len(solved), cut, f"{_label(t)}の最低人数を {t.min_staff}名 → "
+                                                f"{t.min_staff - cut}名 にする"))
+        if group != ALL and t.level == 3 and use > 1:
+            # 担当局1人の同席でよいことにして、他局の応援を入れる
+            solved = [i for i in here if lack[i] <= use - 1 and slack[i] >= 0]
+            if solved:
+                found.append((len(solved), max(lack[i] for i in solved),
+                              f"{_label(t)}をレベル2にして、他局の応援を入れる"))
+    found.sort(key=lambda x: (-x[0], x[1], x[2]))
+    out = [f"{text}({len(r)}コマ中 {n}コマが解消)" for n, _, text in found[:3]]
+    if not found or found[0][0] < len(r):
+        out.append(f"1か所の修正だけでは全部は解消しない。複数の業務で、"
+                   f"合わせて最大{max(lack[i] for i in r)}名分を減らすか移す必要がある")
+    return out
+
+
+def _contradictions(cap: Capacity) -> list[Finding]:
+    out = []
+    for group in cap.have:
+        need, have, lack = cap.need(group), cap.have[group], cap.lack(group)
+        for r in ranges([x > 0 for x in lack]):
+            peak = max(r, key=lambda i: lack[i])
+            involved = sorted(
+                ((cap.demand(group, t), t) for tid, t in cap.tasks.items()
+                 if cap.demand(group, t) and cap.active[tid] & set(r)),
+                key=lambda x: (-x[0], x[1].task_id))
+            who = "全局の人を合わせても" if group == ALL else f"{group}の人が"
+            out.append(Finding(
+                kind="contradiction", ask=group,
+                title=f"{_span(r)} {who}最大{lack[peak]}名足りない",
+                facts=["時間ごとの不足: " + _timeline(r, lack),
+                       f"最も厳しい {_time(peak)} は、必要 {need[peak]}名に対して"
+                       f"出勤できるのは {have[peak]}名"]
+                + ["必要な人数の内訳: " + "、".join(f"{_label(t)} {n}名" for n, t in involved[:8])
+                   + (f"、ほか{len(involved) - 8}件" if len(involved) > 8 else "")],
+                question="この時間の最低人数は、すべて本当に必要ですか？"
+                         "減らせる業務、他局に頼める業務、時間をずらせる業務はありますか？",
+                options=_options(cap, group, r, lack),
+                task_ids=[t.task_id for _, t in involved], slots=[cap.slots[i] for i in r],
+                size=sum(lack[i] for i in r)))
+    return out
+
+
+def _missing(schema: IntermediateSchema, cap: Capacity) -> list[Finding]:
+    out = []
+    bureaus = {p.bureau for p in schema.people}
+    for t in cap.tasks.values():
+        facts = []
+        if not t.start_time or not t.end_time:
+            facts.append("開始時刻か終了時刻が空欄。このままだと、誰も割り当てられない")
+        elif t.start_time >= t.end_time:
+            facts.append(f"終了({t.end_time})が開始({t.start_time})以前になっている")
+        elif not cap.active[t.task_id]:
+            facts.append(f"{t.start_time}〜{t.end_time} に当てはまるコマがない")
+        if t.min_staff is None:
+            facts.append("人数が空欄。このままだと、0名でも違反にならない")
+        elif t.opt_staff is not None and t.max_staff is not None \
+                and not t.min_staff <= t.opt_staff <= t.max_staff:
+            facts.append(f"人数の大小が逆(最低{t.min_staff}・適性{t.opt_staff}・最大{t.max_staff})")
+        if fixed := t.staff_raw.get("fixed"):
+            low, opt, high = fixed["from"]
+            facts.append(f"元の表で人数の大小が逆だった(最低{low}・適性{opt}・最大{high})ので、"
+                         f"最低{fixed['to'][0]}・最大{fixed['to'][2]} とみなしている")
+        if not t.owner_bureau:
+            facts.append("管轄局が空欄")
+        elif t.owner_bureau not in bureaus and not t.is_cross_bureau:
+            facts.append(f"管轄局「{t.owner_bureau}」が名簿にない")
+        if t.level is None:
+            facts.append("レベルが空欄。このままだと、誰でもできる業務として扱う")
+        if facts:
+            out.append(Finding(kind="missing", ask=t.owner_bureau or ALL, title=_label(t),
+                               facts=facts, question="正しい値を教えてください。",
+                               task_ids=[t.task_id], size=len(facts)))
+    known = {a.person_id for a in schema.availability}
+    if lost := [p.person_id for p in schema.people if p.person_id not in known]:
+        out.append(Finding(kind="missing", ask=ALL, title=f"希望データがない人が{len(lost)}名いる",
+                           facts=["ID: " + "、".join(lost), "このままだと、全時間帯で出勤可とみなす"],
+                           question="希望を再提出してもらえますか？", size=len(lost)))
+    return out
+
+
+def _tight(cap: Capacity) -> list[Finding]:
+    out = []
+    for group, have in cap.have.items():
+        need = cap.need(group)
+        flags = [0 < n <= h and n >= TIGHT_RATIO * h for n, h in zip(need, have)]
+        for r in ranges(flags):
+            if len(r) < TIGHT_SLOTS:
+                continue
+            spare = min(have[i] - need[i] for i in r)
+            out.append(Finding(
+                kind="tight", ask=group, title=f"{_span(r)} 休憩に回せる人がほとんどいない",
+                facts=[f"{len(r) / 4:g}時間続けて、出勤できる人の9割以上が必要。"
+                       f"手が空くのは最少で{spare}名"],
+                question="この時間帯に、人数を減らせる業務はありますか？",
+                task_ids=[tid for tid, t in cap.tasks.items()
+                          if cap.demand(group, t) and cap.active[tid] & set(r)],
+                slots=[cap.slots[i] for i in r], size=len(r)))
+    return out
+
+
+def _past_gaps(schema: IntermediateSchema, cap: Capacity) -> list[Finding]:
+    """schema.assignments を過去の実績とみなし、最低人数と比べる。"""
+    ctx = EvalContext(schema, schema.assignments)
+    out = []
+    for tid, t in cap.tasks.items():
+        if not t.min_staff or not cap.active[tid]:
+            continue
+        actual = [len(ctx.members.get((tid, cap.slots[i]), ())) for i in sorted(cap.active[tid])]
+        mid = median(actual)
+        if mid > PAST_RATIO * t.min_staff:
+            continue
+        facts = (["過去のシフトでは、1日を通して誰も入っていない"] if not any(actual) else
+                 [f"最低{t.min_staff}名に対し、過去のシフトの中央値は{mid:g}名"
+                  f"(最少{min(actual)}名・最多{max(actual)}名)"])
+        out.append(Finding(
+            kind="past_gap", ask=t.owner_bureau or ALL, title=_label(t), facts=facts,
+            question="この業務は今も必要ですか？名簿外の人が担当していますか？" if not any(actual)
+            else "実際には何名いれば回りますか？人が足りずに困りましたか？",
+            task_ids=[tid], size=round((t.min_staff - mid) * len(actual))))
+    return out
+
+
+def diagnose(schema: IntermediateSchema, use_past: bool = False) -> list[Finding]:
+    """use_past=False なら、schema.assignments(過去のシフト)は見ない。"""
+    cap = Capacity.of(schema)
+    found = _contradictions(cap) + _missing(schema, cap) + _tight(cap)
+    if use_past:
+        found += _past_gaps(schema, cap)
+    order = list(KINDS)
+    return sorted(found, key=lambda f: (order.index(f.kind), -f.size, f.title))
+
+
+def to_markdown(findings: list[Finding]) -> str:
+    """聞く相手ごとにまとめた質問票。"""
+    count = {k: sum(f.kind == k for f in findings) for k in KINDS}
+    lines = ["# ルールの確認票", "",
+             " / ".join(f"{KINDS[k]} {n}件" for k, n in count.items() if n) or "問題は見つからなかった"]
+    if not count["contradiction"]:
+        lines += ["", "最低人数は、出勤できる人数の範囲ですべて満たせる。"]
+    by_ask = defaultdict(list)
+    for f in findings:
+        by_ask[f.ask].append(f)
+    for ask in sorted(by_ask, key=lambda a: (a != ALL, a)):
+        lines += ["", f"## {'全体(執行部)' if ask == ALL else ask}"]
+        for f in by_ask[ask]:
+            lines += ["", f"### 【{KINDS[f.kind]}】{f.title}", *(f"- {x}" for x in f.facts)]
+            if f.options:
+                lines += ["- 直し方の候補:", *(f"    - {x}" for x in f.options)]
+            lines += ["", f"**質問**: {f.question}"]
+    return "\n".join(lines) + "\n"
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("schema", help="正規化レイヤーが出力した中間スキーマ JSON")
+    ap.add_argument("--fixes", help="委員の回答を反映する修正 JSON")
+    ap.add_argument("--past", action="store_true",
+                    help="中間スキーマに入っている過去のシフトとも比べる")
+    ap.add_argument("--out", help="確認票(Markdown)の出力先。省略時は画面に出す")
+    ap.add_argument("--save-schema", help="修正を反映した中間スキーマの出力先")
+    args = ap.parse_args()
+
+    schema = IntermediateSchema.model_validate_json(Path(args.schema).read_text(encoding="utf-8"))
+    if args.fixes:
+        schema = apply_fixes(schema, load_fixes(args.fixes))
+    findings = diagnose(schema, use_past=args.past)
+    text = to_markdown(findings)
+    if args.out:
+        Path(args.out).write_text(text, encoding="utf-8")
+        print(f"✓ wrote {args.out}\n  {text.splitlines()[2]}")
+    else:
+        print(text)
+    if args.save_schema:
+        Path(args.save_schema).write_text(
+            json.dumps(schema.model_dump(mode="json"), ensure_ascii=False), encoding="utf-8")
+        print(f"✓ wrote {args.save_schema}")
+
+
+if __name__ == "__main__":
+    main()
