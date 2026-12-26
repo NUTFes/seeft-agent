@@ -124,10 +124,10 @@ def test_nothing_better_exists(seed):
     assert r.proven and score([a for a in r.shift if a.task_id]) == min(x for x in found if x)
 
 
-def meal_day(**kw):
+def meal_day(**most):
     """T は 11:00–14:00 に1名。昼食は 12:00–13:00 のうち30分。A は 12:00 から、C は 12:30 から食べる。"""
     s = make_schema(dict(task_id="M", name="昼 食事", start_time="12:00", end_time="13:00"),
-                    dict(task_id="T", level=1, start_time="11:00", end_time="14:00", opt_staff=1), **kw)
+                    dict(task_id="T", level=1, start_time="11:00", end_time="14:00", opt_staff=1, **most))
     before = put("A", "T", *range(20, 24), *range(26, 32)) + put("A", "M", 24, 25) \
         + put("C", "T", 24, 25) + put("C", "M", 26, 27)
     assert not hard(s, before)
@@ -143,6 +143,82 @@ def test_lost_meal_is_put_back_at_another_time():
     # A の代わりは、もう食べた B。X はその日の仕事がなく、入れると食事が新しく要るようになる
     assert not hard(s, r.shift) and [cell(r.shift, "A", i) for i in range(24, 28)] == ["T", "T", "M", "M"]
     assert [cell(r.shift, "B", i) for i in range(24, 28)] == ["M", "M", "T", "T"]
+
+
+def test_two_people_swap_their_meals():
+    """ほかに代われる人がいなければ、もう1人の食事をずらして入れ替わる。"""
+    s, before = meal_day(max_staff=1)
+    edited, pins = hand(before, ("A", 24, "T"), ("A", 25, "T"))
+    r = repair(s, before, edited, pins)
+    assert r.proven and not hard(s, r.shift)
+    assert [[cell(r.shift, p, i) for i in range(24, 28)] for p in "AC"] == [["T", "T", "M", "M"], ["M", "M", "T", "T"]]
+    sections = dict(explain(s, before, edited, r, pins))
+    assert sections["組み直しで食事の時刻が変わった人"] == [
+        "A(総務局): 昼 食事 なし → 12:30〜13:00", "C(総務局): 昼 食事 12:30〜13:00 → 12:00〜12:30"]
+
+
+def test_meal_moves_to_fill_a_gap():
+    """食事がなくなった人がいなくても、食事どきの人数不足を埋めるためにずらす。"""
+    s, before = meal_day()
+    before += put("B", "M", 24, 25) + put("B", "T", 28, 29)
+    edited, pins = hand(before, ("C", 24, None), ("C", 25, None))
+    r = repair(s, before, edited, pins)
+    assert not hard(s, r.shift) and not changed_cells(s, edited, r.shift) & pins
+    assert [cell(r.shift, "B", i) for i in range(24, 28)] == ["T", "T", "M", "M"]  # A は 12:30 から仕事がある
+
+
+def test_pinned_meal_does_not_move():
+    s, before = meal_day(max_staff=1)
+    edited, pins = hand(before, ("A", 24, "T"), ("A", 25, "T"))
+    pins |= {("C", SLOTS[26])}  # 前の回に C の食事を手で決めていた
+    r = repair(s, before, edited, pins)
+    assert hard(s, r.shift).keys() == {("meal", "M", "A")} and r.proven
+
+
+@pytest.mark.parametrize("seed", range(30))
+def test_nothing_better_exists_with_meals(seed):
+    """食事の時間帯2コマ・4人・2業務で、食事の時刻も含めて全部試しても、これより違反を減らせない。"""
+    rng = random.Random(seed)
+    low = {t: rng.randint(0, 2) for t in "TU"}
+    high = {t: n + rng.randint(0, 1) for t, n in low.items()}
+    owner = rng.choice([None, "総務局"])  # U は、総務局だけの業務のことがある
+    window = dict(start_time="12:00", end_time="12:30")
+    s = make_schema(dict(task_id="M", name="昼 食事", meal_slots=1, **window),
+                    dict(task_id="W", level=1, start_time="11:45", end_time="12:00"),
+                    dict(task_id="Y", level=1, start_time="12:30", end_time="12:45"),
+                    *(dict(task_id=t, level=3 if t == "U" and owner else 1, min_staff=low[t], opt_staff=low[t],
+                           max_staff=high[t], **window) for t in "TU"))
+    fits = {p: [None, "T", *(["U"] if not owner or p != "X" else [])] for p in "ABCX"}
+    around = [a for p in "ABCX" for a in put(p, "W", 23) + put(p, "Y", 26)]  # 全員が前後に働くので、食事が要る
+    before = list(around)
+    for p in "ABCX":
+        row = [rng.choice(fits[p]), "M"] if rng.random() < .5 else ["M", rng.choice(fits[p])]
+        before += [a for i, t in enumerate(row, 24) if t for a in put(p, t, i)]
+    edited, pins = hand(before, *((p, rng.choice([24, 25]), rng.choice(fits[p]))
+                                  for p in rng.sample("ABCX", rng.randint(1, 2))))
+    row = lambda shift, p: tuple(cell(shift, p, i) for i in (24, 25))
+    was, mid = ([row(x, p) for p in "ABCX"] for x in (before, edited))
+    count = lambda rows, t, i: sum(r[i] == t for r in rows)
+    lack = lambda rows, t, i: max(0, low[t] - count(rows, t, i))
+    over = lambda rows, t, i: max(0, count(rows, t, i) - high[t])
+    pinned = {(t, i) for p, sid in pins for i in [SLOTS.index(sid) - 24] if (t := mid["ABCX".index(p)][i]) in ("T", "U")}
+    cells = list(product("TU", (0, 1)))
+
+    def score(rows):
+        """(食事のない人, 新しい違反, 足りない人数)。守ることに反する置き方なら None。"""
+        if any(lack(rows, *c) > lack(mid, *c) or over(rows, *c) > over(mid, *c) for c in cells) or any(
+                count(rows, t, i) < min(count(mid, t, i), high[t]) for t, i in pinned):
+            return None
+        short = [lack(rows, *c) - lack(was, *c) for c in cells]
+        return (sum("M" not in r for r in rows), sum(n > 0 for n in short)
+                + sum(over(rows, *c) > over(was, *c) for c in cells), sum(n for n in short if n > 0))
+
+    options = [[r for r in product([*fits[p], "M"], repeat=2) if r != ("M", "M")
+                and all((p, SLOTS[24 + i]) not in pins or r[i] == now[i] for i in (0, 1))
+                and ("M" in r or "M" not in now)] for p, now in zip("ABCX", mid)]
+    r = repair(s, before, edited, pins)
+    assert r.proven
+    assert score([row(r.shift, p) for p in "ABCX"]) == min(x for rows in product(*options) if (x := score(rows)))
 
 
 @pytest.mark.parametrize("free", [range(20, 24), range(28, 32), range(20, 32)])

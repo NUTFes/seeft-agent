@@ -18,7 +18,8 @@
   会電対応に1人足した直しを、別の1人を抜いて打ち消さないため
 - どの業務も、人数の過不足とレベルを、直した表より悪くしない。
   1つの業務を0人にしたり、担当局の人を全員抜いたりして、ほかの不足を消すような解を避けるため
-- 食事中の人は動かさない。手直しで食事がなくなった人だけ、別の時刻に入れ直す
+- 食事中の人は動かさない。手直しで食事がなくなった人だけ、別の時刻に入れ直す。
+  それでも食事の時間帯に問題が残るときだけ、ほかの人の食事も、同じ時間帯の中でずらして解き直す
 - 仕事を足すと食事が新しく要るようになる人(昼から来る人を朝に入れるなど)は使わない
 """
 
@@ -35,7 +36,7 @@ from seeft_eval.config import load_config
 from seeft_eval.context import EvalContext
 from seeft_eval.hard_checks import build_hard_constraints
 from seeft_eval.soft_scores import rest_pattern
-from seeft_export.review import find_problems, worse_problems
+from seeft_export.review import Problem, find_problems, worse_problems
 from seeft_method_b.declarations import staffed_tasks
 from seeft_normalize.schema import Assignment, AssignStatus, IntermediateSchema
 
@@ -50,6 +51,7 @@ TIRED = 2               # 1時間以上の休みなしに、上限を超えて�
 NEW_STINT = 3           # 仕事の切り替わりが増える
 NEW_PERSON = 3          # 予定が変わる人が増える
 BELOW_TARGET = 1        # 適性人数を下回る
+SHIFT_MEAL = 6          # 食事の時刻が変わる
 
 
 @dataclass
@@ -74,19 +76,47 @@ def repair(schema: IntermediateSchema, before: Iterable[Assignment], edited: Ite
         elif not p.rest and key[0] != "outside":
             broken.add(p.slot)
     out = Repair(edited, [order[i] for i in sorted(broken)])
-    state = {(pid, sid): Assignment(person_id=pid, slot_id=sid, status=AssignStatus.unassigned)
+    first = {(pid, sid): Assignment(person_id=pid, slot_id=sid, status=AssignStatus.unassigned)
              for pid in ctx.people for sid in order}
-    state |= {(a.person_id, a.slot_id): a for a in edited}
-    old = EvalContext(schema, before)
+    first |= {(a.person_id, a.slot_id): a for a in edited}
+    old, was = EvalContext(schema, before), find_problems(schema, before)
+
+    def solve(state: dict[Cell, Assignment], block: list[int], shift: frozenset[str] = frozenset()) -> bool:
+        try:
+            _Block(schema, old, EvalContext(schema, state.values()), state, pinned,
+                   [order[i] for i in block], hungry, time_limit, out, shift).solve()
+            return True
+        except _TimeUp:
+            out.proven = False
+            return False
+
+    def left(state: dict[Cell, Assignment]) -> dict[tuple, Problem]:
+        """人を動かせば直るかもしれない問題。"""
+        return {k: p for k, p in worse_problems(was, find_problems(schema, list(state.values()))).items()
+                if k[0] in ("staff_min", "staff_max", "meal") or (k[0] == "level_fit" and len(k) == 3)}
+
+    def badness(found: dict[tuple, Problem]) -> tuple[int, int, float]:
+        return (sum(k[0] == "meal" for k in found), len(found),
+                sum(p.size - (was[k].size if k in was else 0) for k, p in found.items() if k[0] == "staff_min"))
+
+    state = first
     for block in _blocks(broken):
         trial = dict(state)
-        try:
-            _Block(schema, old, EvalContext(schema, state.values()), trial, pinned,
-                   [order[i] for i in block], hungry, time_limit, out).solve()
-        except _TimeUp:  # この時間帯は、直した表のまま残す
-            out.proven = False
-        else:
+        if solve(trial, block):  # 時間切れなら、この時間帯は直した表のまま残す
             state = trial
+
+    # 食事の時間帯に残った問題は、ほかの人の食事もずらせることにして、直した表から解き直す
+    windows = {t: {order.index(s) for s in ctx.active_slots(ctx.tasks[t])} for t in sorted(ctx.meals)}
+    found = left(state)
+    shift = {t for t, w in windows.items() if any(
+        k[1] == t if k[0] == "meal" else k[0] != "staff_max" and p.slot in w for k, p in found.items())}
+    area = set().union(*(windows[t] for t in shift))
+    for _ in windows:  # 解き直す範囲にかかる、入れ直し中の食事も範囲に含める
+        area = area.union(*(windows[t] for _, t in hungry if windows[t] & area))
+    for block in _blocks(area):
+        trial = state | {(pid, order[i]): first[pid, order[i]] for pid in ctx.people for i in block}
+        if solve(trial, block, frozenset(shift)) and badness(new := left(trial)) < badness(found):
+            state, found = trial, new
     out.shift = list(state.values())
     return out
 
@@ -115,6 +145,15 @@ class _Goals:
 
 
 @dataclass
+class _Eaters:
+    """食事の選び方が同じ人たち。人数を決める段階では区別しない。"""
+    people: list[str]
+    task_id: str
+    spans: list[list[str]]  # 食事を入れられるコマの並び
+    now: int | None         # いまの食事が spans の何番目か。食事がなくなった人は None
+
+
+@dataclass
 class _Block:
     schema: IntermediateSchema
     old: EvalContext  # 直す前
@@ -125,6 +164,7 @@ class _Block:
     hungry: set[tuple[str, str]]  # (食事がなくなった人, 食事)
     time_limit: float
     result: Repair
+    shift: frozenset[str] = frozenset()  # 時刻をずらしてよい食事
     owed: dict[str, set[str]] = field(default_factory=dict)  # _costs_a_meal の結果
     cleared: list[Assignment] = field(default_factory=list)  # 取り直すために空けた、途中までの食事
 
@@ -144,7 +184,8 @@ class _Block:
                     self.open[sid].add(t)
         longest = load_config().fatigue.max_consecutive_slots
         self.tired = {pid for pid in self.ctx.workers if max(rest_pattern(self.ctx.day(pid))[0]) > longest}
-        starts = self._meal_starts()
+        self.origin = {cell: self._job(*cell) for cell in self.state}
+        choices = self._meal_choices()
         self.fixed = {sid: defaultdict(list) for sid in self.slots}  # コマ → 業務 → 動かさない人
         self.movable: dict[str, dict[str, str]] = {sid: {} for sid in self.slots}  # コマ → 人 → 業務か IDLE
         for sid in self.slots:
@@ -156,26 +197,28 @@ class _Block:
                     self.movable[sid][pid] = now
                 elif now in self.open[sid]:
                     self.fixed[sid][now].append(pid)
-        # 食事を入れ直す人がいるときだけ、時間帯をまとめて解く。ほかのコマは独立している
-        joint = {s for (pid, tid), _ in starts.items() for s in self.ctx.active_slots(self.ctx.tasks[tid])}
+        # 食事を入れる時刻を選ぶ人がいるときだけ、時間帯をまとめて解く。ほかのコマは独立している
+        eaters = self._group(choices)
+        joint = {s for e in eaters for span in e.spans for s in span}
         groups = [g for g in [[s for s in self.slots if s in joint],
                               *([s] for s in self.slots if s not in joint)] if g]
-        # 食事に行く人の代わりは、同じ局の人だと人数の増減に表れない。いまの仕事を行き先に足しておく
         limits: dict[str, tuple[int, int]] = {}
-        wanted = {self._job(pid, s) for pid, _ in starts for s in joint & set(self.slots)} - {IDLE}
+        wanted: set[str] = set()
         plan: Plan = {}
         for group in groups:
-            found, arrivals, meals = self._headcounts(group, starts if set(group) & joint else {})
+            found, arrivals, meals = self._headcounts(group, eaters if set(group) & joint else [])
             limits |= found
             wanted |= arrivals
             plan |= meals
+        # 食事に行く人の代わりは、同じ局の人だと人数の増減に表れない。その人の仕事を行き先に足しておく
+        wanted |= {self._job(*cell) for cell in plan} - {IDLE} - self.ctx.meals
         # コマごとに解いてから、それを出発点にして、変更のあるコマ全体で変更を減らす。
         # いきなり全体を解くと、時間内に1つも解が見つからないことがある
         eating = set(plan)
         for sid in self.slots:
             plan |= self._people([sid], limits, wanted, eating, plan)
         changed = [sid for sid in self.slots if any(
-            plan.get((pid, sid), now) != now for pid, now in self.movable[sid].items())]
+            plan[pid, sid] != self.origin[pid, sid] for pid in self.movable[sid])]
         if len(changed) > 1:
             try:
                 plan |= self._people(changed, limits, wanted, eating, plan)
@@ -234,22 +277,52 @@ class _Block:
         self.owed[pid] = {self.slots[i - here[0]] for i in out}
         return self.owed[pid]
 
-    def _meal_starts(self) -> dict[tuple[str, str], list[list[str]]]:
-        """食事がなくなった人 → 食事を入れ直せるコマの並び。途中まで残っている食事は、取り直すので空ける。"""
-        out = {}
+    def _meal_choices(self) -> list[tuple[str, _Eaters]]:
+        """食事を入れる時刻を選ぶ人と、その選び方。いまの食事は、選び直すので空ける。"""
+        out, chosen = [], set()
         for pid, tid in sorted(self.hungry):
-            window, n = self.ctx.active_slots(self.ctx.tasks[tid]), self.meals[tid]
-            if not set(window) <= set(self.slots):
-                continue
-            spans = [window[i:i + n] for i in range(len(window) - n + 1)]
-            ok = lambda s: self._job(pid, s) == tid or self._can_move(pid, s, self._job(pid, s))
-            if spans := [span for span in spans if all(map(ok, span))]:
-                out[pid, tid] = spans
-                for s in window:
-                    if self._job(pid, s) == tid and (pid, s) not in self.pinned:
-                        self.cleared.append(self.state[pid, s])
-                        self.state[pid, s] = Assignment(person_id=pid, slot_id=s, status="unassigned")
+            if choice := self._choose(pid, tid):
+                out.append((pid, choice))
+                chosen.add(pid)
+        # 1人につき1つの食事だけをずらす
+        for tid in sorted(self.shift & self.meals.keys(), key=lambda t: (len(self._window(t)), t)):
+            for pid in sorted({p for s in self._window(tid) for p in self.ctx.members.get((tid, s), ())} - chosen):
+                at = [s for s in self.ctx.slots if self._job(pid, s) == tid]
+                if any((pid, s) in self.pinned for s in at):
+                    continue
+                self._costs_a_meal(pid)  # 食事を空ける前に調べておく。ずらすだけで、なくなりはしないため
+                if choice := self._choose(pid, tid, at):
+                    out.append((pid, choice))
+                    chosen.add(pid)
         return out
+
+    def _window(self, tid: str) -> list[str]:
+        return self.ctx.active_slots(self.ctx.tasks[tid])
+
+    def _choose(self, pid: str, tid: str, at: list[str] | None = None) -> _Eaters | None:
+        window, n = self._window(tid), self.meals[tid]
+        if not set(window) <= set(self.slots):
+            return None
+        ok = lambda s: self._job(pid, s) == tid or self._can_move(pid, s, self._job(pid, s))
+        spans = [window[i:i + n] for i in range(len(window) - n + 1) if all(map(ok, window[i:i + n]))]
+        if not spans or (at is not None and (at not in spans or len(spans) == 1)):
+            return None
+        for s in window:
+            if self._job(pid, s) == tid and (pid, s) not in self.pinned:
+                self.cleared.append(self.state[pid, s])
+                self.state[pid, s] = Assignment(person_id=pid, slot_id=s, status="unassigned")
+        return _Eaters([pid], tid, spans, spans.index(at) if at else None)
+
+    def _group(self, choices: list[tuple[str, _Eaters]]) -> list[_Eaters]:
+        out: dict[tuple, _Eaters] = {}
+        for pid, e in choices:
+            free = tuple(s for s in self._window(e.task_id) if pid in self.movable[s])
+            key = (pid,) if e.now is None else (self.bureau[pid], free, e.now, tuple(s[0] for s in e.spans))
+            if (key, e.task_id) in out:
+                out[key, e.task_id].people.append(pid)
+            else:
+                out[key, e.task_id] = e
+        return list(out.values())
 
     # ---- 両方の段階で使う制約 ----
 
@@ -297,26 +370,56 @@ class _Block:
             cp.add(below >= target - n)
             goals.costs.append(BELOW_TARGET * below)
 
-    def _eat(self, cp: cp_model.CpModel, goals: _Goals, starts: dict) -> tuple[dict, dict]:
-        """食事を入れ直す変数。((人, 食事, 開始), (人, コマ)) → 変数 を返す。"""
-        begin, eating = {}, defaultdict(list)
-        for (pid, tid), spans in starts.items():
-            none = cp.new_bool_var("")
-            goals.violations.append(MEAL_FIRST * none)
-            for i, span in enumerate(spans):
-                begin[pid, tid, i] = v = cp.new_bool_var("")
-                for s in span:
-                    eating[pid, s].append(v)
-            cp.add(sum(begin[pid, tid, i] for i in range(len(spans))) + none == 1)
-        return begin, eating
-
     # ---- 1. 人数 ----
 
-    def _headcounts(self, group: list[str], starts: dict) -> tuple[dict[str, tuple[int, int]], set[str], Plan]:
-        """(コマ → (違反の数, 足りない人数), 人を足した業務, 入れ直した食事)"""
+    def _eat(self, cp: cp_model.CpModel, goals: _Goals, eaters: list[_Eaters]) -> tuple[list, dict]:
+        """(eaters と同じ並びで、開始ごとの人数, (局, コマ) → 食事に行く人数) の変数を返す。"""
+        begin, away, each = [], defaultdict(list), defaultdict(list)
+        for e in eaters:
+            n, first = len(e.people), e.people[0]
+            row = [cp.new_int_var(0, n, "") for _ in e.spans]
+            begin.append(row)
+            if e.now is None:
+                none = cp.new_bool_var("")
+                goals.violations.append(MEAL_FIRST * none)
+                cp.add(sum(row) + none == 1)
+            else:
+                cp.add(sum(row) == n)
+                goals.costs.append(SHIFT_MEAL * (n - row[e.now]))
+            for i, (v, span) in enumerate(zip(row, e.spans)):
+                if e.now is not None:
+                    cp.add_hint(v, n if i == e.now else 0)
+                for s in span:
+                    if first in self.movable[s]:
+                        away[self.bureau[first], s].append(v)
+                    if e.now is None:
+                        each[first, s].append(v)
+        for xs in each.values():  # 2つの食事がなくなった人も、同じコマに両方は入れない
+            cp.add_at_most_one(xs)
+        return begin, away
+
+    def _seat(self, eaters: list[_Eaters], counts: list[list[int]]) -> Plan:
+        """開始ごとの人数から、誰がいつ食べるかを決める。その時刻に仕事のない人から動かす。"""
+        plan: Plan = {}
+        for e, row in zip(eaters, counts):
+            rest = list(e.people)
+            for i, span in enumerate(e.spans):
+                if i == e.now:
+                    continue
+                rest.sort(key=lambda p: (sum(self._job(p, s) != IDLE for s in span), p))
+                for pid in rest[:row[i]]:
+                    plan |= {(pid, s): e.task_id for s in span}
+                rest = rest[row[i]:]
+            if e.now is not None:
+                plan |= {(pid, s): e.task_id for pid in rest for s in e.spans[e.now]}
+        return plan
+
+    def _headcounts(self, group: list[str],
+                    eaters: list[_Eaters]) -> tuple[dict[str, tuple[int, int]], set[str], Plan]:
+        """(コマ → (違反の数, 足りない人数), 人を足した業務, 食事)"""
         cp, goals = cp_model.CpModel(), _Goals()
         parts: dict[str, _Goals] = {}
-        begin, eating = self._eat(cp, goals, starts)
+        begin, eating = self._eat(cp, goals, eaters)
         arrivals: dict[str, list] = defaultdict(list)
         for sid in group:
             parts[sid] = part = _Goals(costs=goals.costs)
@@ -339,7 +442,7 @@ class _Block:
                     arrivals[t].append(more)
             for b, n in size.items():
                 working = sum(v for (_, x), v in count.items() if x == b)
-                away = sum(v for p in people if self.bureau[p] == b for v in eating.get((p, sid), ()))
+                away = sum(eating.get((b, sid), ()))
                 cp.add(working + away <= n)
                 woken = cp.new_int_var(0, resting[b], "")  # 空いている人では足りず、休憩から出る人
                 cp.add(woken >= working + away - (n - resting[b]))
@@ -351,15 +454,15 @@ class _Block:
         total = lambda xs: round(solver.value(sum(xs)))
         return ({sid: (total(p.violations), total(p.missing)) for sid, p in parts.items()},
                 {t for t, xs in arrivals.items() if any(solver.value(x) for x in xs)},
-                {(pid, sid): tid for (pid, tid, i), v in begin.items() if solver.value(v)
-                 for sid in starts[pid, tid][i]})
+                self._seat(eaters, [[solver.value(v) for v in row] for row in begin]))
 
     # ---- 2. 誰を動かすか ----
 
     def _people(self, slots: list[str], limits: dict[str, tuple[int, int]], wanted: set[str],
                 eating: set[Cell], plan: Plan) -> Plan:
         """slots の予定を返す。plan は決まっている分。slots の分は、探し始める場所として使う。"""
-        moved = {pid for (pid, sid), t in plan.items() if sid not in slots and t != self._job(pid, sid)}
+        moved = {pid for (pid, sid), t in plan.items()
+                 if (sid not in slots or (pid, sid) in eating) and t != self.origin[pid, sid]}
         cp, goals = cp_model.CpModel(), _Goals()
         order = list(self.ctx.slots)
         x: dict[tuple[str, str, str], cp_model.IntVar] = {}  # (人, コマ, 業務か IDLE)

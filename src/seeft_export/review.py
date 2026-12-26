@@ -251,7 +251,7 @@ def worse_problems(was: dict[tuple, Problem], now: dict[tuple, Problem]) -> dict
     return {k: p for k, p in now.items() if k not in was or p.size > was[k].size}
 
 
-def _spans(slots: list[int], ctx: EvalContext) -> str:
+def spans(slots: list[int], ctx: EvalContext) -> str:
     """連続しているコマ番号の範囲を「10:00〜11:00」にする。"""
     times = [s.time for s in ctx.slots.values()] + ["24:00"]
     return f"{short_time(times[slots[0]])}〜{short_time(times[slots[-1] + 1])}"
@@ -269,7 +269,7 @@ def describe(rows: list[tuple[Problem, Problem | None]], ctx: EvalContext) -> li
     def text(p: Problem, was: Problem | None) -> str:
         return p.detail + (f" ← 前は{was.amount}" if was and was.amount else "")
     timed = _runs(((p.subject, text(p, w)), p.slot) for p, w in rows if p.slot is not None)
-    lines = [(slots[0], f"{what[0]} {_spans(slots, ctx)}: {what[1]}") for what, slots in timed]
+    lines = [(slots[0], f"{what[0]} {spans(slots, ctx)}: {what[1]}") for what, slots in timed]
     return [x for _, x in sorted(lines)] + sorted(
         f"{p.subject}: {text(p, w)}" for p, w in rows if p.slot is None)
 
@@ -344,7 +344,7 @@ def review(schema: IntermediateSchema, before: Iterable[Assignment],
                           for s in ctx.slots):
             filled.append(f"{ctx.tasks[tid].name}: 最大{max(n)}名")
     return Review(
-        changes=[f"{ctx.people[pid].name}({ctx.people[pid].bureau}) {_spans(slots, ctx)}: {a} → {b}"
+        changes=[f"{ctx.people[pid].name}({ctx.people[pid].bureau}) {spans(slots, ctx)}: {a} → {b}"
                  for (pid, a, b), slots in sorted(_runs(changed), key=lambda x: (x[0][0], x[1][0]))],
         n_cells=len(changed), n_people=len({x[0][0] for x in changed}),
         total_cells=len(ctx.people) * len(ctx.slots),

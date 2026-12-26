@@ -18,7 +18,7 @@ from pathlib import Path
 from seeft_eval.context import EvalContext
 from seeft_eval.report import load_pins, load_shift, save_shift
 from seeft_export.review import (
-    SHOWN, TableError, changed_cells, describe, find_problems, read_edited, review, totals, worse_problems)
+    SHOWN, TableError, changed_cells, describe, find_problems, read_edited, review, spans, totals, worse_problems)
 from seeft_export.table import WRITERS, ShiftTable, add_out_argument, check_new_files, write_xlsx
 from seeft_normalize.schema import Assignment, IntermediateSchema
 
@@ -42,6 +42,18 @@ def _by_hand(key: tuple, pinned: set[tuple[str, str]], ctx: EvalContext) -> bool
     return False
 
 
+def _moved_meals(ctx: EvalContext, edited: EvalContext) -> list[str]:
+    """食事がなくなって入れ直した人も含む。"""
+    order, out = list(ctx.slots), []
+    for tid in sorted(ctx.meals):
+        for pid, p in ctx.people.items():
+            was, now = ([i for i, s in enumerate(order) if pid in c.members.get((tid, s), ())] for c in (edited, ctx))
+            if now and now != was:
+                out.append(f"{p.name}({p.bureau}): {ctx.tasks[tid].name} "
+                           f"{spans(was, ctx) if was else 'なし'} → {spans(now, ctx)}")
+    return out
+
+
 def explain(schema: IntermediateSchema, before: list[Assignment], edited: list[Assignment],
             result: Repair, pinned: set[tuple[str, str]]) -> list[tuple[str, list[str]]]:
     """(見出し, 行) の並び。"""
@@ -54,9 +66,11 @@ def explain(schema: IntermediateSchema, before: list[Assignment], edited: list[A
     why = ("ほかの業務や食事を今より悪くせずに直す方法がない" if result.proven else
            "計算を途中で打ち切ったので、まだ直せるかもしれない")
     count = lambda r: f"{r.n_people}人・{r.n_cells}コマ" if r.n_cells else "なし"
+    meals = _moved_meals(ctx, EvalContext(schema, edited))
     return [
         (f"手で直したところ: {count(hand)}", hand.changes),
         (f"組み直しで動かしたところ: {count(tool)}", tool.changes),
+        *([("組み直しで食事の時刻が変わった人", meals)] if meals else []),
         ("手直しで起きて、組み直しで解けた問題",
          lines([k for k, p in broke.items() if not p.rest and k not in left], mid)),
         ("残った問題(直したところ自体が原因。固定したので動かしていない)",
