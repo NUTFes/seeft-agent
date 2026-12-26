@@ -3,7 +3,8 @@
     uv run python -m seeft_export.review 中間スキーマJSON 直す前のシフトJSON 直した表(.xlsx/.csv)
         [--out 作り直した表.xlsx] [--save-shift 直したシフトJSON] [--report 結果.txt]
 
-知らせるだけで、自動では直さない。読めないセルが1つでもあれば、場所を全部挙げて止まる。
+知らせるだけで、自動では直さない。直したところを残してほかの人を動かすのは seeft_repair.run。
+読めないセルが1つでもあれば、場所を全部挙げて止まる。
 業務名の書き間違いを「外部の予定で不在」と読むと、問題が見えなくなるため。
 """
 
@@ -11,7 +12,6 @@ from __future__ import annotations
 
 import argparse
 import difflib
-import json
 import sys
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
@@ -25,7 +25,7 @@ from openpyxl import load_workbook
 from seeft_eval.config import load_config
 from seeft_eval.context import EvalContext
 from seeft_eval.hard_checks import build_hard_constraints, run_hard_checks
-from seeft_eval.report import load_shift
+from seeft_eval.report import load_pins, load_shift, save_shift
 from seeft_eval.soft_scores import is_rest_exempt, rest_pattern, run_soft_scores
 from seeft_normalize.schema import Assignment, AssignStatus, IntermediateSchema, Task
 from seeft_normalize.source import (
@@ -246,6 +246,11 @@ def find_problems(schema: IntermediateSchema, shift: list[Assignment]) -> dict[t
     return out
 
 
+def worse_problems(was: dict[tuple, Problem], now: dict[tuple, Problem]) -> dict[tuple, Problem]:
+    """now にあって、was にないか、was より悪くなった問題。"""
+    return {k: p for k, p in now.items() if k not in was or p.size > was[k].size}
+
+
 def _spans(slots: list[int], ctx: EvalContext) -> str:
     """連続しているコマ番号の範囲を「10:00〜11:00」にする。"""
     times = [s.time for s in ctx.slots.values()] + ["24:00"]
@@ -259,7 +264,7 @@ def _runs(items: Iterable[tuple[tuple, int]]) -> Iterator[tuple[tuple, list[int]
         yield what, [slot for _, (_, slot) in g]
 
 
-def _describe(rows: list[tuple[Problem, Problem | None]], ctx: EvalContext) -> list[str]:
+def describe(rows: list[tuple[Problem, Problem | None]], ctx: EvalContext) -> list[str]:
     """(問題, もう一方のシフトでの同じ問題) を、時間をまとめて文にする。"""
     def text(p: Problem, was: Problem | None) -> str:
         return p.detail + (f" ← 前は{was.amount}" if was and was.amount else "")
@@ -267,6 +272,21 @@ def _describe(rows: list[tuple[Problem, Problem | None]], ctx: EvalContext) -> l
     lines = [(slots[0], f"{what[0]} {_spans(slots, ctx)}: {what[1]}") for what, slots in timed]
     return [x for _, x in sorted(lines)] + sorted(
         f"{p.subject}: {text(p, w)}" for p, w in rows if p.slot is None)
+
+
+def _changes(old: ShiftTable, new: ShiftTable) -> list[tuple[tuple[str, str, str], int]]:
+    """((person_id, 前の文字, 後の文字), コマの番号)"""
+    return [((pid, a[0] or "空き", b[0] or "空き"), i)
+            for pid in old.cells for i, (a, b) in enumerate(zip(old.cells[pid], new.cells[pid]))
+            # 同じ名前の別の業務に変わったときも、変更として数える
+            if (a[0], a[1] and a[1].task_id) != (b[0], b[1] and b[1].task_id)]
+
+
+def changed_cells(schema: IntermediateSchema, before: Iterable[Assignment],
+                  after: Iterable[Assignment]) -> set[tuple[str, str]]:
+    old = ShiftTable(schema, list(before))
+    order = list(old.ctx.slots)
+    return {(pid, order[i]) for (pid, _, _), i in _changes(old, ShiftTable(schema, list(after)))}
 
 
 @dataclass
@@ -308,16 +328,13 @@ def review(schema: IntermediateSchema, before: Iterable[Assignment],
     before, after = list(before), list(after)
     old, new = ShiftTable(schema, before), ShiftTable(schema, after)
     ctx = new.ctx
-    changed = [((pid, a[0] or "空き", b[0] or "空き"), i)
-               for pid in old.cells for i, (a, b) in enumerate(zip(old.cells[pid], new.cells[pid]))
-               # 同じ名前の別の業務に変わったときも、変更として数える
-               if (a[0], a[1] and a[1].task_id) != (b[0], b[1] and b[1].task_id)]
+    changed = _changes(old, new)
     was, now = find_problems(schema, before), find_problems(schema, after)
-    worse = [(p, was.get(k)) for k, p in now.items() if k not in was or p.size > was[k].size]
+    worse = [(p, was.get(k)) for k, p in worse_problems(was, now).items()]
     # 良くなったがまだ残る問題は今の状態を、なくなった問題は前の状態を書く
     better = [(now[k], p) if k in now else (p, None) for k, p in was.items()
               if k not in now or now[k].size < p.size]
-    pick = lambda rows, rest: _describe([r for r in rows if r[0].rest == rest], ctx)
+    pick = lambda rows, rest: describe([r for r in rows if r[0].rest == rest], ctx)
     gone = lambda rest: [f"解消: {x}" for x in pick([r for r in better if r[1] is None], rest)] + [
         f"改善: {x}" for x in pick([r for r in better if r[1]], rest)]
     filled = []
@@ -332,22 +349,27 @@ def review(schema: IntermediateSchema, before: Iterable[Assignment],
         n_cells=len(changed), n_people=len({x[0][0] for x in changed}),
         total_cells=len(ctx.people) * len(ctx.slots),
         new=pick(worse, False), solved=gone(False), new_rest=pick(worse, True), solved_rest=gone(True),
-        filled=filled, totals=_totals(schema, before, after, was, now))
+        filled=filled, totals=totals(schema, [before, after], [was, now]))
 
 
-def _totals(schema: IntermediateSchema, before: list[Assignment], after: list[Assignment],
-            was: dict[tuple, Problem], now: dict[tuple, Problem]) -> list[str]:
-    count = lambda found, *kinds: sum(k[0] in kinds for k in found)
-    hard = [sum(not p.rest and k[0] != "outside" for k, p in x.items()) for x in (was, now)]
-    a, b = run_soft_scores(schema, before), run_soft_scores(schema, after)
-    moved = [f"{SOFT_NAMES[x.constraint_id]} {x.points:.1f} → {y.points:.1f}"
-             for x, y in zip(a.items, b.items) if f"{x.points:.1f}" != f"{y.points:.1f}"]
+def totals(schema: IntermediateSchema, shifts: list[list[Assignment]],
+           found: list[dict[tuple, Problem]]) -> list[str]:
+    """shifts を順に並べて比べる。found は、それぞれの find_problems の結果。"""
+    arrow = lambda values: " → ".join(map(str, values))
+    count = lambda *kinds: arrow(sum(k[0] in kinds for k in x) for x in found)
+    hard = arrow(sum(not p.rest and k[0] != "outside" for k, p in x.items()) for x in found)
+    soft = [run_soft_scores(schema, shift) for shift in shifts]
+    moved = []
+    for items in zip(*(s.items for s in soft)):
+        points = [f"{x.points:.1f}" for x in items]
+        if len(set(points)) > 1:
+            moved.append(f"{SOFT_NAMES[items[0].constraint_id]} {arrow(points)}")
     return [
-        f"最低人数の不足: {count(was, 'staff_min')} → {count(now, 'staff_min')}か所(業務 × 15分)",
-        f"決まりの違反の合計(不足を含む): {hard[0]} → {hard[1]}件",
-        f"休憩が目安に足りない人: {count(was, 'break')} → {count(now, 'break')}名",
-        f"休みなしに働く時間が上限を超える人: {count(was, 'overwork')} → {count(now, 'overwork')}名",
-        f"soft スコア: {a.score:.1f} → {b.score:.1f}" + (f"({'、'.join(moved)})" if moved else "")]
+        f"最低人数の不足: {count('staff_min')}か所(業務 × 15分)",
+        f"決まりの違反の合計(不足を含む): {hard}件",
+        f"休憩が目安に足りない人: {count('break')}名",
+        f"休みなしに働く時間が上限を超える人: {count('overwork')}名",
+        f"soft スコア: {arrow(f'{s.score:.1f}' for s in soft)}" + (f"({'、'.join(moved)})" if moved else "")]
 
 
 def main() -> None:
@@ -375,8 +397,7 @@ def main() -> None:
     for path in outs:
         WRITERS[path.suffix.lower()](path, table)
     if args.save_shift:
-        Path(args.save_shift).write_text(json.dumps(
-            {"assignments": [a.model_dump(mode="json") for a in after]}, ensure_ascii=False), encoding="utf-8")
+        save_shift(args.save_shift, after, load_pins(args.shift) | changed_cells(schema, before, after))
     if args.report:
         Path(args.report).write_text(result.text() + "\n", encoding="utf-8")
     for path in filter(None, [*outs, args.save_shift, args.report]):

@@ -120,12 +120,18 @@ def write_csv(path: str | Path, table: ShiftTable) -> None:
             w.writerow([*table.profile(p), *(text for text, _, _ in table.cells[p.person_id])])
 
 
-def write_xlsx(path: str | Path, table: ShiftTable) -> None:
+def write_xlsx(path: str | Path, table: ShiftTable, notes: Iterable[str] = ()) -> None:
+    """notes があれば、「変更点」のシートに1行ずつ書く。"""
     wb = Workbook()
     scope = table.schema.meta.get("scope", {})
     label = " ".join(filter(None, [table.schema.meta.get("source"), scope.get("day"), scope.get("weather")]))
     _write_people(wb.active, table, label)
     _write_tasks(wb.create_sheet("業務ごとの人数"), table, label)
+    if notes:
+        ws = wb.create_sheet("変更点")
+        ws.column_dimensions["A"].width = 100
+        for r, line in enumerate(notes, start=1):
+            _put(ws, r, 1, line)
     wb.save(path)
 
 

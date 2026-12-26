@@ -4,6 +4,7 @@
 
 --shift を省略すると、参照シフト(中間スキーマの assignments)を自己採点する。
 シフト JSON は、Assignment の配列か、それを assignments に持つオブジェクト。
+手で直したセル(固定)は pinned に [人, コマ] の配列で持つ。採点には使わない。
 """
 
 from __future__ import annotations
@@ -87,6 +88,18 @@ def load_shift(path: str | Path) -> list[Assignment]:
             raise ValueError(f"{path} に assignments がない")
         data = data["assignments"]
     return TypeAdapter(list[Assignment]).validate_python(data)
+
+
+def load_pins(path: str | Path) -> set[tuple[str, str]]:
+    """手で直したセルの (person_id, slot_id)。固定のないファイルなら空。"""
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    return {(pid, sid) for pid, sid in data.get("pinned", [])} if isinstance(data, dict) else set()
+
+
+def save_shift(path: str | Path, shift: Iterable[Assignment], pins: Iterable[tuple[str, str]]) -> None:
+    Path(path).write_text(json.dumps({
+        "assignments": [a.model_dump(mode="json") for a in shift],
+        "pinned": sorted(map(list, pins))}, ensure_ascii=False), encoding="utf-8")
 
 
 def main() -> None:

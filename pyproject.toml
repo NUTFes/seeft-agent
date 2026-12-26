@@ -20,7 +20,7 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/seeft_normalize", "src/seeft_eval", "src/seeft_synth", "src/seeft_method_b", "src/seeft_diagnose", "src/seeft_export"]
+packages = ["src/seeft_normalize", "src/seeft_eval", "src/seeft_synth", "src/seeft_method_b", "src/seeft_diagnose", "src/seeft_export", "src/seeft_repair"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
