@@ -26,6 +26,7 @@ from seeft_normalize.source import clean
 
 PROFILE = ["名前", "局", "部門", "休憩", "学年", "新入生"]  # 時刻の前に並ぶ列。44th の表に合わせた
 PROFILE_WIDTHS = [14, 8, 16, 5, 5, 7]
+PEOPLE_SHEET = "シフト"
 CELL_WORDS = {"break": "休憩", "standby": "院講待機", "unavailable": "不可"}  # meta にないときの既定
 FROM_SHIFT = "シフト本体: "  # 参照シフトから補った不在の理由に付く前置き
 
@@ -39,7 +40,7 @@ UNDECIDED = PatternFill("solid", fgColor="FFD966")
 LINE = Border(*[Side(style="thin", color="D9D9D9")] * 4)
 
 
-def _time(hhmm: str) -> str:
+def short_time(hhmm: str) -> str:
     return hhmm.removeprefix("0")  # 元の表に合わせて 6:00 と書く
 
 
@@ -81,7 +82,7 @@ class ShiftTable:
 
     @property
     def times(self) -> list[str]:
-        return [_time(s.time) for s in self.ctx.slots.values()]
+        return [short_time(s.time) for s in self.ctx.slots.values()]
 
     @property
     def same_names(self) -> list[str]:
@@ -157,7 +158,7 @@ def _on(color: str) -> str:
 
 
 def _write_people(ws, table: ShiftTable, label: str) -> None:
-    ws.title = "シフト"
+    ws.title = PEOPLE_SHEET
     ws["A1"] = label
     ws["A1"].font = Font(name=FONT, bold=True, size=12)
     header = [*PROFILE, *table.times]
@@ -195,7 +196,7 @@ def _write_tasks(ws, table: ShiftTable, label: str) -> None:
     for c, name in enumerate([*columns, *table.times], start=1):
         _put(ws, 3, c, name, HEAD, bold=True)
     for r, (t, count, lacking) in enumerate(rows, start=4):
-        when = f"{_time(t.start_time or '?')}〜{_time(t.end_time or '?')}"
+        when = f"{short_time(t.start_time or '?')}〜{short_time(t.end_time or '?')}"
         staff = (["全員", None, None] if t.task_id in table.ctx.meals else
                  ["未定", None, None] if t.task_id in undecided else
                  [t.min_staff, f"仮 {t.opt_staff}" if t.staff_from_past else t.opt_staff, t.max_staff])
@@ -214,17 +215,28 @@ def _write_tasks(ws, table: ShiftTable, label: str) -> None:
 WRITERS = {".csv": write_csv, ".xlsx": write_xlsx}
 
 
+def add_out_argument(ap: argparse.ArgumentParser, required: bool = True) -> None:
+    ap.add_argument("--out", required=required, nargs="+",
+                    help="表の書き出し先。.xlsx か .csv(両方並べてもよい)")
+
+
+def check_new_files(ap: argparse.ArgumentParser, tables: Iterable, others: Iterable = ()) -> None:
+    """書き始める前に、書き出し先を確かめる。"""
+    for path in map(Path, tables):
+        if path.suffix.lower() not in WRITERS:
+            ap.error(f"{path}: .xlsx か .csv にする")
+    for path in map(Path, filter(None, [*tables, *others])):
+        if path.exists():
+            ap.error(f"{path} がすでにある。手で直したものかもしれないので上書きしない")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("schema", help="シフトを作るのに使った中間スキーマ JSON")
     ap.add_argument("shift", help="シフトの JSON")
-    ap.add_argument("--out", required=True, nargs="+", help="書き出し先。.xlsx か .csv(両方並べてもよい)")
+    add_out_argument(ap)
     args = ap.parse_args()
-    for path in map(Path, args.out):
-        if path.suffix.lower() not in WRITERS:
-            ap.error(f"{path}: .xlsx か .csv にする")
-        if path.exists():
-            ap.error(f"{path} がすでにある。手で直したものかもしれないので上書きしない")
+    check_new_files(ap, args.out)
 
     schema = IntermediateSchema.model_validate_json(Path(args.schema).read_text(encoding="utf-8"))
     table = ShiftTable(schema, load_shift(args.shift))

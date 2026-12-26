@@ -222,14 +222,16 @@ def _read_raw(path: Path) -> pd.DataFrame:
                          for r in rows], dtype=object)
 
 
-def read_table(path: Path, kind: str, fmt: SourceFormat, issues: Issues) -> pd.DataFrame | None:
+def read_table(path: Path, kind: str, fmt: SourceFormat, issues: Issues,
+               raw: pd.DataFrame | None = None) -> pd.DataFrame | None:
     """見出しの行を探して読み、列名を項目名(name, bureau など)に直す。
 
     時刻の列は HH:MM にする。必要な列がなければ issues に書いて None を返す。
+    raw は、CSV 以外から読んだ表をそのまま渡すとき。
     """
     aliases = {_squash(a): key for key, names in fmt.columns[kind].items() for a in names}
     try:
-        raw = _read_raw(path)
+        raw = _read_raw(path) if raw is None else raw
     except UnreadableFile as e:
         issues.error(str(e))
         return None
