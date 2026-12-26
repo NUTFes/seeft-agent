@@ -18,7 +18,7 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/seeft_normalize", "src/seeft_eval"]
+packages = ["src/seeft_normalize", "src/seeft_eval", "src/seeft_synth"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
