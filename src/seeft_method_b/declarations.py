@@ -11,7 +11,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from seeft_eval.config import (
-    BreakFairnessParams, BreakParams, FatigueParams, WarpParams, WishParams)
+    BreakFairnessParams, BreakParams, FatigueParams, StintParams, WarpParams, WishParams)
 from seeft_normalize.schema import Constraint, Hardness, IntermediateSchema
 
 
@@ -43,6 +43,7 @@ ROSTER_PARAMS: dict[str, type[BaseModel]] = {
     "load_balance": NoParams,
     "fatigue": FatigueParams,
     "break_fairness": BreakFairnessParams,
+    "stint": StintParams,
 }
 # 扱える type → params の型
 PARAMS: dict[str, type[BaseModel]] = {

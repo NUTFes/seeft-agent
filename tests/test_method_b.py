@@ -4,6 +4,7 @@ from collections import Counter
 
 import pytest
 
+from seeft_eval.config import load_config
 from seeft_eval.context import EvalContext
 from seeft_eval.hard_checks import run_hard_checks
 from seeft_eval.report import evaluate
@@ -147,7 +148,7 @@ def search_of(schema, steps=0, declarations=None):
     schema = schema.without_reference()
     constraints = parse_declarations(declarations or default_declarations(schema), schema)
     ctx = EvalContext(schema, [])
-    search = _Search(ctx, constraints, staff_weight=28)
+    search = _Search(ctx, constraints, staff_weight=load_config().weights["staff_opt"])
     search.load(_initial(ctx, plan_headcount(schema, constraints)))
     search.run(steps, seed=0)
     return search
@@ -203,7 +204,7 @@ def test_incremental_values_match_a_recount(seed):
     s = search_of(schema, steps=30_000)
     placed = {(p.person_id, sid): s.tasks[v].task_id for p, row in zip(s.people, s.rows)
               for sid, v in zip(s.slots, row) if v >= 0}
-    fresh = _Search(s.ctx, s.constraints, staff_weight=28)
+    fresh = _Search(s.ctx, s.constraints, staff_weight=load_config().weights["staff_opt"])
     fresh.load(placed)
     for name in ("rows", "count", "owners", "stay", "near", "spread", "total_load", "rest"):
         assert getattr(s, name) == getattr(fresh, name), name

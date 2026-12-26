@@ -144,6 +144,21 @@ def test_fatigue_counts_until_a_one_hour_rest(day, expected):
     assert item("fatigue", make_schema(), shift(A=day)).satisfaction == pytest.approx(expected)
 
 
+@pytest.mark.parametrize("day, expected, n", [
+    ("PPPP", 1, 1), ("PP", 0.5, 1), ("PQPQ", 0.25, 4),
+    ("SS", 1, 1), ("S", 0.5, 1),             # もともと30分の業務は、30分続ければよい
+    ("PPPPMMPPPP", 1, 2),                    # 食事は1人分がもともと短い
+    ("PPPPZQQQQ", 1, 2),                     # 対象外のタスクは判定しない
+    ("PPbbbbPP", 0.5, 2),                    # 休憩を挟めば別の1回と数える
+])
+def test_stint(day, expected, n):
+    tasks = [dict(task_id=t, start_time="06:00", end_time="12:00") for t in "PQ"] + [
+        dict(task_id="S", start_time="06:00", end_time="06:30"),
+        dict(task_id="M", name="朝 食事", start_time="06:00", end_time="12:00")]
+    r = item("stint", make_schema(tasks), shift(A=day))
+    assert (r.satisfaction, r.n) == (expected, n)
+
+
 def test_gini():
     assert gini([5, 5, 5]) == pytest.approx(0)
     assert gini([0, 0, 0, 1]) == pytest.approx(0.75)

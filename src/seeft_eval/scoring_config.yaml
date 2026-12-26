@@ -38,12 +38,17 @@ fatigue:                    # S7
   over_limit_score: 0.5     # 上限を超えた時点の点。そこから長いほど下げる(暫定)
   zero_at_slots: 32         # 8時間で0点(暫定)
 
+stint:                      # S9
+  min_slots: 4              # 1つの仕事を続ける長さの目安(1時間)。もともと短い業務は、その長さまで
+  exempt_keywords: [食事, 朝食, 昼食, 夕食]  # 1人分がもともと短いので対象外(タスク名の部分一致)
+
 weights:                    # 合計100。仮の値(SCORING.md §7-5)
-  wish: 10                  # S1
-  staff_opt: 28             # S2
-  warp: 14                  # S4
-  break: 12                 # S3
-  handover: 12              # S5
-  break_fairness: 9         # S8
-  load_balance: 7           # S6
+  wish: 9                   # S1
+  staff_opt: 26             # S2
+  warp: 13                  # S4
+  break: 11                 # S3
+  handover: 11              # S5
+  break_fairness: 8         # S8
+  load_balance: 6           # S6
   fatigue: 8                # S7
+  stint: 8                  # S9

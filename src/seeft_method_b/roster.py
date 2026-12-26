@@ -1,4 +1,4 @@
-"""配置人数に個人を割り当て、休憩・移動・交代・負担(S1・S3–S8)が良くなるように組み替える。
+"""配置人数に個人を割り当て、休憩・移動・交代・負担・細切れ(S1・S3–S9)が良くなるように組み替える。
 
 1. compiler.py が決めた人数に、前のコマの仕事を続けられる人から順に当てはめる
 2. 2人の予定を入れ替える、1人を外す・足す・別の業務に回す、を多数試し、
@@ -12,9 +12,8 @@
 この段階の結果は最適とは証明できないが、試す回数で打ち切るので、同じ入力なら必ず同じ結果になる。
 
 採点の抜け穴を突かないための決めごと
-- 短い仕事への細切れを避ける。採点項目にはないが、15分ごとに持ち場が変わる表は使えないため
-- 移動と交代は、良い切り替えの割合ではなく悪い切り替えの数を減らす。
-  割合だと、良い切り替えを増やすだけで上がってしまう
+- 移動・交代・細切れは、良いものの割合ではなく悪いものの数を減らす。
+  割合だと、良いものを増やすだけで上がってしまう
 - 仕事が1コマもない人を増やさない(採点は、仕事がある人だけを対象にするため)
 """
 
@@ -31,7 +30,7 @@ from itertools import accumulate, groupby
 from seeft_eval.config import load_config
 from seeft_eval.context import EvalContext
 from seeft_eval.soft_scores import (
-    REST_SLOTS, is_rest_exempt, move_rule, rest_pattern, strain)
+    REST_SLOTS, is_rest_exempt, move_rule, rest_pattern, stint_goal, strain)
 from seeft_normalize.schema import AssignStatus, Assignment, Constraint, IntermediateSchema
 
 from .compiler import HeadcountPlan
@@ -39,8 +38,9 @@ from .declarations import ROSTER_PARAMS
 
 IDLE, AWAY = -1, -2
 STEPS = 3_000_000    # 組み替えを試す回数。44th の1日分で約30秒
-MIN_STINT = 4        # 1つの仕事を続ける長さの目安(コマ)。もともと短い業務は、その長さまで
-STINT_WEIGHT = 40    # 細切れの重さ。移動(S4)の配点14と比べて、短い仕事1回は移動なしの切り替え約3回分
+CHOP_FACTOR = 3      # 組み替えの間だけ、細切れ(S9)を配点の何倍で効かせるか。44th の3日分では、
+                     # 合計点はほぼ同じ(-0.4〜+1.0)のまま、S9 が 0.78〜0.84 から 0.90〜0.94 に上がった
+TYPICAL_STINT = 4    # 仕事1回の平均の長さの見込み(コマ)。1日の仕事の回数を見積もるのに使う
 HOT, COLD = 0.01, 0.0005  # 焼きなましの温度(点)。1回の組み替えで動くのは 0.01 点前後
 
 
@@ -164,7 +164,11 @@ class _Search:
         self.strain = [strain(n, params["fatigue"]) if "fatigue" in params else 0.0
                        for n in range(self.n_slots + 1)]
         self.max_load = params.get("wish", {}).get("max_load_ratio", 0.0)
-        self.stint = [min(MIN_STINT, len(a)) for a in self.active]
+        # タスク → 続けたコマ数 → S9 の減点の割合
+        goals = [stint_goal(t, len(a), params["stint"]) if "stint" in params else 0
+                 for t, a in zip(self.tasks, self.active)]
+        self.choppy = [[max(0.0, 1 - n / g) if g else 0.0 for n in range(self.n_slots + 1)]
+                       for g in goals]
         self.needs_rest = [not is_rest_exempt(p) for p in self.people]
 
     # ---- 状態 ----
@@ -191,12 +195,12 @@ class _Search:
         # 割合の分母。探索中は固定する
         w, k = self.rules.weight, max(1, len(self.workers))
         cells = sum(v >= 0 for row in self.rows for v in row)
-        switches = cells / MIN_STINT  # 全員が目安の長さで仕事を変えるとしたときの回数
+        stints = cells / TYPICAL_STINT
         pairs = sum(max(0, len(a) - 1) for a in self.active)
         self.w_wish, self.w_fatigue = w["wish"] / k, w["fatigue"] / k
         self.w_break = w["break"] / max(1, cells)
-        self.w_warp = w["warp"] / max(1, switches)
-        self.w_stint = STINT_WEIGHT / max(1, switches)
+        self.w_warp = w["warp"] / max(1, stints)
+        self.w_stint = CHOP_FACTOR * w["stint"] / max(1, stints)
         self.w_handover = w["handover"] / max(1, pairs)
 
         self.state = {p: self.person(p, self.rows[p]) for p in self.workers}
@@ -221,7 +225,7 @@ class _Search:
                 stretch += n
                 longest = max(longest, stretch)
                 blocks += waiting
-                short += n < self.stint[v]
+                short += self.choppy[v][n]
                 if last >= 0:
                     bad += v != last and gap < self.move_slots and self.far[last][v]
                 last, gap, waiting = v, 0, 0

@@ -1,7 +1,7 @@
-"""Soft スコア(S1–S8)。SCORING.md §3.2・§4.2 準拠。
+"""Soft スコア(S1–S9)。SCORING.md §3.2・§4.2 準拠。
 
 各項目の充足度を 0–1 で出し、重みを掛けて合計する(満点100)。
-対象が1件もない項目の充足度は、人を対象とするもの(S1・S3・S6・S7・S8)は 0、
+対象が1件もない項目の充足度は、人を対象とするもの(S1・S3・S6・S7・S8・S9)は 0、
 切り替えや交代を対象とするもの(S4・S5)と S2 は 1 とする。
 空のシフト表が、休憩や負担の項目で高得点になるのを防ぐため。
 """
@@ -224,6 +224,27 @@ def strain(longest: int, params: dict) -> float:
     return 1 - over + over * (longest - limit) / (params["zero_at_slots"] - limit)
 
 
+def stint_goal(task: Task, active: int, params: dict) -> int:
+    """1回に続けてほしいコマ数。active は業務の稼働コマ数。0なら細切れを判定しない。"""
+    if any(k in task.name for k in params["exempt_keywords"]):
+        return 0
+    return min(params["min_slots"], active)
+
+
+def _stint(ctx: EvalContext, params: dict) -> tuple[float, int]:
+    """S9: 1つの仕事を続けた長さが、目安(1時間)に届いているか。仕事1回ごとの平均。"""
+    goals = {t.task_id: stint_goal(t, len(ctx.active_slots(t)), params)
+             for t in ctx.tasks.values()}
+    scores = []
+    for pid in ctx.workers:
+        # 二重割り当て(H1違反)のコマは、代表として ID が最小のタスクで見る
+        row = (min(ctx.tasks_by_cell.get((pid, sid), [""])) for sid in ctx.slots)
+        for tid, g in groupby(row):
+            if goal := goals.get(tid):  # 対象外のタスクは、本来の長さが分からない
+                scores.append(min(1.0, len(list(g)) / goal))
+    return _mean(scores, 0.0)
+
+
 # type → (ID, 採点関数)
 SCORERS: dict[str, tuple[str, Callable[[EvalContext, dict], tuple[float, int]]]] = {
     "wish": ("S1", _wish),
@@ -234,6 +255,7 @@ SCORERS: dict[str, tuple[str, Callable[[EvalContext, dict], tuple[float, int]]]]
     "load_balance": ("S6", _load_balance),
     "fatigue": ("S7", _fatigue),
     "break_fairness": ("S8", _break_fairness),
+    "stint": ("S9", _stint),
 }
 
 

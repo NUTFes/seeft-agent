@@ -46,7 +46,7 @@ def test_defect_lowers_its_target_item(synth, name):
 
 
 @pytest.mark.parametrize("name", [
-    "overbind", "lose_breaks", "no_travel", "no_overlap", "concentrate", "long_runs"])
+    "overbind", "lose_breaks", "no_travel", "no_overlap", "concentrate", "long_runs", "chop"])
 def test_moving_work_keeps_headcount(synth, name):
     def headcount(assignments):
         return sorted((a.slot_id, a.task_id) for a in assignments if a.status == "assigned")
@@ -68,10 +68,10 @@ def test_search_improves_every_defect():
     rng = np.random.default_rng(0)
     drop = np.array([[0.1 if i == j == 0 else 0.5 if i == j else 0.1
                       for j in range(len(TYPES))] for i in range(1, len(TYPES))])
-    current = np.array([28.0] + [72 / 7] * 7)
+    current = np.array([28.0] + [72 / 8] * 8)
     w = best(drop, current, candidates(2000, rng), rng)
     assert w.sum() == pytest.approx(100) and (w >= LOWER).all() and (w <= UPPER).all()
-    # 理論上の最良は、項目1を下限の4にして、残り96を7項目に等分したとき
-    ideal = (10 + 0.4 * 96 / 7) / (10 + 0.4 * 72 / 7)
+    # 理論上の最良は、項目1を下限の4にして、残り96を8項目に等分したとき
+    ideal = (10 + 0.4 * 96 / 8) / (10 + 0.4 * 72 / 8)
     assert gain(drop, current, w) == pytest.approx(ideal, rel=0.005)
     assert w[0] < 6

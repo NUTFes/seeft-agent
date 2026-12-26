@@ -208,6 +208,20 @@ def uneven_breaks(b: Board, level: float, rng: random.Random) -> None:
             b.grid[q][i] = (BREAK, None)
 
 
+def chop(b: Board, level: float, rng: random.Random) -> None:
+    """S9: 選ばれた人の仕事を、同じ局の別の仕事の人と15分おきに入れ替える。"""
+    for p in _pick(b.workers, level, rng):
+        for start, end, cell in b.runs(p):
+            if cell[0] != ASSIGNED or end - start < 4:
+                continue
+            for q in b.by_bureau[b.bureau[p]]:
+                other = b.grid[q][start:end]
+                if other[0][0] == ASSIGNED and other[0] != cell and len(set(other)) == 1:
+                    for i in range(start + 1, end, 2):
+                        b.grid[p][i], b.grid[q][i] = b.grid[q][i], b.grid[p][i]
+                    break
+
+
 # 欠陥 → (おもに対応する項目, 処理)
 DEFECTS: dict[str, tuple[str, Callable[[Board, float, random.Random], None]]] = {
     "overbind": ("wish", overbind),
@@ -218,6 +232,7 @@ DEFECTS: dict[str, tuple[str, Callable[[Board, float, random.Random], None]]] = 
     "concentrate": ("load_balance", concentrate),
     "long_runs": ("fatigue", long_runs),
     "uneven_breaks": ("break_fairness", uneven_breaks),
+    "chop": ("stint", chop),
 }
 
 

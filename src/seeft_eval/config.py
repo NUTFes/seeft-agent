@@ -59,12 +59,18 @@ class FatigueParams(_Strict):
         return self
 
 
+class StintParams(_Strict):
+    min_slots: int = Field(gt=0)
+    exempt_keywords: list[str]
+
+
 class ScoringConfig(_Strict):
     wish: WishParams
     break_: BreakParams = Field(alias="break")
     break_fairness: BreakFairnessParams
     warp: WarpParams
     fatigue: FatigueParams
+    stint: StintParams
     weights: dict[str, float]
 
     @model_validator(mode="after")
