@@ -16,6 +16,7 @@ from pathlib import Path
 
 from .assignments import normalize_assignments
 from .availability import apply_shift_absences, normalize_availability
+from .past import add_past_staff
 from .persons import normalize_persons
 from .schema import IntermediateSchema
 from .slots import build_slots
@@ -46,10 +47,12 @@ def _mark_rest_exempt(people, names: list[str], issues: Issues) -> None:
 
 def build_schema(data_dir: str | Path, day: str, weather: str = "晴れ",
                  fmt: SourceFormat | None = None, issues: Issues | None = None,
-                 ) -> IntermediateSchema:
+                 past: IntermediateSchema | None = None) -> IntermediateSchema:
     """元データを読む。読めないところがあれば、全部集めてから SourceError で知らせる。
 
     止めるほどではない問題は issues.warnings と meta["input_warnings"] に入る。
+    past は、人数の決まっていない業務の実績を引くための、過去の年の中間スキーマ。
+    省略時は、このデータに組み終わったシフトがあればそれを使う。
     """
     fmt = fmt or load_format(data_dir)
     issues = issues if issues is not None else Issues()
@@ -94,9 +97,13 @@ def build_schema(data_dir: str | Path, day: str, weather: str = "晴れ",
         for bureau, n in Counter(p.bureau for p in missing).items():
             issues.note(f"希望データがない人。{LOCAL_CONFIG} の availability_backfill_names か、"
                         "希望ファイルの不足を確認する", f"{bureau} {size[bureau]}人中{n}人")
+    if past and not past.assignments:
+        issues.error("過去の中間スキーマに、組み終わったシフトが入っていない")
+    if past and (was := past.meta.get("scope", {}).get("day")) != day:
+        issues.error(f"過去の中間スキーマが別の日のもの: {was}(作るのは{day})")
     issues.stop_if_errors()
 
-    return IntermediateSchema(
+    schema = IntermediateSchema(
         people=people, tasks=tasks, slots=build_slots(day),
         availability=availability, assignments=assignments,
         meta={
@@ -125,9 +132,13 @@ def build_schema(data_dir: str | Path, day: str, weather: str = "晴れ",
                     for t in tasks_all if t.staff_raw.get("fixed")
                 ],
             },
-            "input_warnings": issues.warnings,
         },
     )
+    if past or assignments:
+        for name in add_past_staff(schema, past or schema):
+            issues.note("人数が決まっておらず、過去のシフトに同じ名前の業務もない", name)
+    schema.meta["input_warnings"] = issues.warnings
+    return schema
 
 
 def main():
@@ -137,6 +148,8 @@ def main():
     ap.add_argument("--weather", default="晴れ")
     ap.add_argument("--edition", type=int, help="回(45 など)。省略時は format.yaml か 44")
     ap.add_argument("--format", help="書式の YAML。省略時は <data>/format.yaml があれば使う")
+    ap.add_argument("--past", metavar="JSON",
+                    help="過去の年の、同じ日の中間スキーマ。人数の決まっていない業務の実績を引く")
     ap.add_argument("--check", action="store_true", help="問題を挙げるだけで、出力しない")
     ap.add_argument("--out", default=None,
                     help="省略時は ./out/intermediate_<回>_<day>_<weather>.json")
@@ -144,8 +157,10 @@ def main():
 
     fmt = load_format(args.data, args.format, args.edition)
     issues = Issues()
+    past = IntermediateSchema.model_validate_json(
+        Path(args.past).read_text(encoding="utf-8")) if args.past else None
     try:
-        schema = build_schema(args.data, args.day, args.weather, fmt, issues)
+        schema = build_schema(args.data, args.day, args.weather, fmt, issues, past)
     except SourceError as e:
         print(f"✗ {e}", file=sys.stderr)
     for w in issues.warnings:

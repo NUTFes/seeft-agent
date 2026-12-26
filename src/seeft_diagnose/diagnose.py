@@ -183,9 +183,12 @@ def _missing(schema: IntermediateSchema, cap: Capacity) -> list[Finding]:
     bureaus = {p.bureau for p in schema.people}
     answers = last_answers(schema)
     for t in cap.tasks.values():
-        # 「今のままでよい」と確認済みか、やらないことになった業務は、もう聞かない
-        if answers.get(t.task_id) == {} or t.max_staff == 0:
+        # 「今のままでよい」と確認済みか、やらないことになった業務は、もう聞かない。
+        # 人数が未定のときの「今のままでよい」は、何人か分からないままなので聞き直す
+        undecided = schema.is_undecided(t)
+        if (answers.get(t.task_id) == {} and not undecided) or t.max_staff == 0:
             continue
+        question = "正しい値を教えてください。"
         facts, fields = [], []
         if not t.start_time or not t.end_time:
             facts.append("開始時刻か終了時刻が空欄。このままだと、誰も割り当てられない")
@@ -196,8 +199,16 @@ def _missing(schema: IntermediateSchema, cap: Capacity) -> list[Finding]:
         if facts:
             fields += ["start_time", "end_time"]
         staff = len(facts)
-        if t.min_staff is None:
-            facts.append("人数が空欄。このままだと、0名でも違反にならない")
+        if undecided:
+            facts.append((f"人数の欄に「{t.staff_word}」とあり、何名必要か分からない" if t.staff_word
+                          else "人数が空欄") + "。このままだと、誰も割り当てない")
+            question = ("何名必要か、最低人数か適性人数に書いてください。"
+                        "人を割り当てなくてよければ「この業務はやらない」と答えてください。")
+        elif t.staff_from_past:
+            facts.append(f"人数が空欄なので、{t.past_staff.source}の実績の{t.opt_staff}名を、仮の適性人数にしている")
+            question = "これでよければ「今のままでよい」、違えば正しい値を答えてください。"
+        elif t.min_staff is None:
+            facts.append("最低人数が空欄。このままだと、0名でも違反にならない")
         elif t.opt_staff is not None and t.max_staff is not None \
                 and not t.min_staff <= t.opt_staff <= t.max_staff:
             facts.append(f"人数の大小が逆(最低{t.min_staff}・適性{t.opt_staff}・最大{t.max_staff})")
@@ -205,6 +216,8 @@ def _missing(schema: IntermediateSchema, cap: Capacity) -> list[Finding]:
             low, opt, high = fixed["from"]
             facts.append(f"元の表で人数の大小が逆だった(最低{low}・適性{opt}・最大{high})ので、"
                          f"最低{fixed['to'][0]}・最大{fixed['to'][2]} とみなしている")
+        if t.past_staff and (undecided or t.staff_from_past):
+            facts.append(str(t.past_staff))
         if len(facts) > staff:
             fields += ["min_staff", "opt_staff", "max_staff"]
         if not t.owner_bureau or (t.owner_bureau not in bureaus and not t.is_cross_bureau):
@@ -216,9 +229,11 @@ def _missing(schema: IntermediateSchema, cap: Capacity) -> list[Finding]:
         if t.level is None:
             fields.append("level")
             facts.append("レベルが空欄。このままだと、誰でもできる業務として扱う")
+        if undecided and set(fields) - {"min_staff", "opt_staff", "max_staff"}:
+            question += "ほかの空欄も埋めてください。"
         if facts:
             out.append(Finding(kind="missing", ask=t.owner_bureau or ALL, title=_label(t),
-                               facts=facts, question="正しい値を教えてください。",
+                               facts=facts, question=question,
                                task_ids=[t.task_id], fields=fields, size=len(facts)))
     known = {a.person_id for a in schema.availability}
     if lost := [p.person_id for p in schema.people if p.person_id not in known]:

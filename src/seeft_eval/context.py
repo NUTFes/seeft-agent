@@ -22,6 +22,7 @@ class EvalContext:
         self.tasks = {t.task_id: t for t in schema.tasks}
         self.status_words = schema.status_words
         self.meals = {t.task_id for t in schema.tasks if schema.is_meal(t)}
+        self.undecided = {t.task_id for t in schema.tasks if schema.is_undecided(t)}
         self.slots = {s.slot_id: s for s in sorted(schema.slots, key=lambda s: s.index)}
         self.unavailable = {(a.person_id, a.slot_id): a.reason
                             for a in schema.availability if not a.available}

@@ -67,5 +67,5 @@ words:
 meal_slots: 2          # 1人が1回の食事に使うコマ数(30分)
 staff_words:
   maximum: [Maximum]   # 総動員
-  effort: [気合い]     # 人数の制約なし
+  effort: [気合い]     # 何人か分からない。質問票で聞く。最大だけがこの語なら、上限なしとみなす
   everyone: [全員]

@@ -12,7 +12,8 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from seeft_eval.config import (
     BreakFairnessParams, BreakParams, FatigueParams, StintParams, WarpParams, WishParams)
-from seeft_normalize.schema import Constraint, Hardness, IntermediateSchema
+from seeft_eval.context import EvalContext
+from seeft_normalize.schema import Constraint, Hardness, IntermediateSchema, Task
 
 
 class _Params(BaseModel):
@@ -63,6 +64,19 @@ PARAMS: dict[str, type[BaseModel]] = {
 }
 HARD_ONLY = {"uniqueness", "availability", "staff_max", "level_fit", "meal"}
 SOFT_ONLY = {"staff_opt", *ROSTER_PARAMS}
+
+
+def staffed_tasks(ctx: EvalContext, constraints: Iterable[Constraint]) -> list[Task]:
+    """人を割り当てるタスク。休憩などの状態の語と食事は、別に扱うので含まない。
+
+    何人必要か分からないタスクは、宣言で人数が決められていない限り除く。除かないと
+    「何人でもよい」という扱いになり、必要のない人まで入ってしまう。
+    """
+    decided = {c.params["task_id"] for c in constraints if c.type.startswith("staff_")
+               and "task_id" in c.params}
+    return [t for t in ctx.tasks.values()
+            if t.name not in ctx.status_words and t.task_id not in ctx.meals
+            and (t.task_id not in ctx.undecided or t.task_id in decided)]
 
 
 class DeclarationError(ValueError):

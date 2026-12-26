@@ -74,6 +74,23 @@ class Person(BaseModel):
     remark_raw: Optional[str] = None
 
 
+class PastStaff(BaseModel):
+    """過去の実際のシフトで、その業務に入っていた人数。"""
+    source: str                  # 44th など
+    typical: int                 # 登録された時間帯での中央値。誰もいないか、時刻が空欄なら0
+    seen: int = 0                # 人がいたコマだけの中央値
+    start: Optional[str] = None  # 人がいた時間。typical が0でなければ、登録された時間帯の中
+    end: Optional[str] = None
+    outside: bool = False        # 登録された時間帯には誰もおらず、違う時間にいた
+
+    def __str__(self) -> str:
+        if not self.seen:
+            return f"{self.source}の実際のシフトには、誰も入っていない"
+        where = "登録と違う時間の" if self.outside else ""
+        return (f"{self.source}の実際のシフトでは、{where}{self.start}〜{self.end}に"
+                f"{self.typical or self.seen}名(中央値)が入っていた")
+
+
 class Task(BaseModel):
     task_id: str
     name: str
@@ -88,11 +105,20 @@ class Task(BaseModel):
     opt_staff: Optional[int] = None
     max_staff: Optional[int] = None
     staff_raw: dict = Field(default_factory=dict)  # 元の min/opt/max 生値を保持
+    past_staff: Optional[PastStaff] = None  # 人数の決まっていない業務だけに付く
+    staff_from_past: bool = False  # 適性人数は過去の実績で、まだ確認していない
     meet_place: Optional[str] = None
     work_place: Optional[str] = None
     meal_slots: Optional[int] = None  # 食事だけ。1人が使うコマ数(None = 全体の既定)
     remark_raw: Optional[str] = None
     color: Optional[str] = None  # シフト表での背景色(#RRGGBB)
+
+    @property
+    def staff_word(self) -> Optional[str]:
+        """人数の欄にある、数にできない語(気合い など)。"""
+        if any(n is not None for n in (self.min_staff, self.opt_staff, self.max_staff)):
+            return None
+        return next((v for k in ("opt", "min", "max") if (v := self.staff_raw.get(k))), None)
 
 
 class Slot(BaseModel):
@@ -155,6 +181,11 @@ class IntermediateSchema(BaseModel):
         """
         name = re.sub(r"\s*[((][^()()]*[))]\s*$", "", task.name).strip()
         return name.endswith(tuple(self.meta.get("meal_words", MEAL_WORDS)))
+
+    def is_undecided(self, task: Task) -> bool:
+        """何人必要か分からない業務か。人数が決まるまで、誰も割り当てない。"""
+        return (task.min_staff is None and task.opt_staff is None and task.max_staff is None
+                and task.name not in self.status_words and not self.is_meal(task))
 
     def meal_slots(self, task: Task) -> int:
         """その食事に1人が使うコマ数。"""

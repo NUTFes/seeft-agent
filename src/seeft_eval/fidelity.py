@@ -35,10 +35,16 @@ class FidelityResult(BaseModel):
 
 def run_fidelity(schema: IntermediateSchema, assignments: Iterable[Assignment],
                  reference: Iterable[Assignment]) -> FidelityResult:
-    """対象(day × weather)にないタスクの参照セルは、方式側が割り当てられないので除く。"""
+    """次の参照セルは除く。
+
+    - 対象(day × weather)にないタスクと、人数が未定のタスク: 方式側が割り当てられない
+    - 適性人数に過去の実績を使ったタスク: 参照から写した人数なので、一致しても実力ではない
+    """
     ctx = EvalContext(schema, assignments)
+    usable = {tid for tid, t in ctx.tasks.items()
+              if tid not in ctx.undecided and not t.staff_from_past}
     target = {cell: tasks for cell, tasks in EvalContext(schema, reference).tasks_by_cell.items()
-              if tasks <= ctx.tasks.keys()}
+              if tasks <= usable}
     both = target.keys() & ctx.tasks_by_cell.keys()
     return FidelityResult(
         matched=sum(target[cell] == ctx.tasks_by_cell[cell] for cell in both),

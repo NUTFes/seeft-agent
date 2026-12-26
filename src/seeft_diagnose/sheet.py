@@ -172,10 +172,11 @@ def _now(t: Task, schema: IntermediateSchema) -> str:
     if schema.is_meal(t):  # 人数と入れる人の欄は使わない
         return "\n".join([when, f"1人{_show('meal_slots', schema.meal_slots(t))}",
                           f"管轄: {_show('owner_bureau', t.owner_bureau)}"])
+    staff = " ".join(f"{name}{'空欄' if n is None else n}"
+                     for name, n in [("最低", t.min_staff), ("適性", t.opt_staff), ("最大", t.max_staff)])
     return "\n".join([
         when,
-        "最低{} 適性{} 最大{}".format(*("空欄" if getattr(t, k) is None else getattr(t, k)
-                                    for k in STAFF)),
+        f"人数: {t.staff_word}" if t.staff_word else staff + ("(仮)" if t.staff_from_past else ""),
         f"入れる人: {_show('level', t.level)}", f"管轄: {_show('owner_bureau', t.owner_bureau)}"])
 
 

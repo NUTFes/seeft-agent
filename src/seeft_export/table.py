@@ -35,6 +35,7 @@ AWAY = PatternFill("solid", fgColor="BFBFBF")
 REST = PatternFill("solid", fgColor="EDEDED")
 ACTIVE = PatternFill("solid", fgColor="E2EFDA")
 SHORT = PatternFill("solid", fgColor="FF7C80")
+UNDECIDED = PatternFill("solid", fgColor="FFD966")
 LINE = Border(*[Side(style="thin", color="D9D9D9")] * 4)
 
 
@@ -176,12 +177,18 @@ def _write_people(ws, table: ShiftTable, label: str) -> None:
     _finish(ws, 2, PROFILE_WIDTHS, 9, len(table.times), freeze=2)
 
 
+def _unsure(t: Task, undecided: set[str]) -> bool:
+    return t.staff_from_past or t.task_id in undecided
+
+
 def _write_tasks(ws, table: ShiftTable, label: str) -> None:
     rows = table.headcounts()
     short = sum(len(s) for _, _, s in rows)
+    undecided = table.ctx.undecided
     ws["A1"] = f"{label} 業務ごとの人数" if label else "業務ごとの人数"
     ws["A1"].font = Font(name=FONT, bold=True, size=12)
     ws["A2"] = (f"赤 = 最低人数に足りない({short}か所)。緑 = 業務の時間。"
+                f"黄 = 人数が未定か、過去の実績を使った仮の人数({sum(_unsure(t, undecided) for t, _, _ in rows)}件。確認が必要)。"
                 "書き出した時点の人数で、「シフト」のシートを直しても変わらない。")
     ws["A2"].font = Font(name=FONT, size=9)
     columns = ["業務", "管轄", "時間", "最低", "適性", "最大", "赤の数"]
@@ -189,12 +196,17 @@ def _write_tasks(ws, table: ShiftTable, label: str) -> None:
         _put(ws, 3, c, name, HEAD, bold=True)
     for r, (t, count, lacking) in enumerate(rows, start=4):
         when = f"{_time(t.start_time or '?')}〜{_time(t.end_time or '?')}"
-        staff = ["全員", "", ""] if t.task_id in table.ctx.meals else [t.min_staff, t.opt_staff, t.max_staff]
+        staff = (["全員", None, None] if t.task_id in table.ctx.meals else
+                 ["未定", None, None] if t.task_id in undecided else
+                 [t.min_staff, f"仮 {t.opt_staff}" if t.staff_from_past else t.opt_staff, t.max_staff])
+        unsure = _unsure(t, undecided)
         for c, value in enumerate([t.name, t.owner_bureau, when, *staff, len(lacking) or None], start=1):
-            _put(ws, r, c, value, SHORT if c == len(columns) and lacking else None)
+            _put(ws, r, c, value, SHORT if c == len(columns) and lacking else
+                 UNDECIDED if unsure and c < len(columns) else None)
         active = set(table.ctx.active_slots(t))
         for c, sid in enumerate(table.ctx.slots, start=len(columns) + 1):
-            _put(ws, r, c, count.get(sid), SHORT if sid in lacking else ACTIVE if sid in active else None,
+            _put(ws, r, c, count.get(sid), SHORT if sid in lacking else
+                 (UNDECIDED if unsure else ACTIVE) if sid in active else None,
                  center=True)
     _finish(ws, 3, [34, 9, 13, 5, 5, 5, 7], 5.5, len(table.times), freeze=2)
 

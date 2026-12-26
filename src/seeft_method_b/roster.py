@@ -34,7 +34,7 @@ from seeft_eval.soft_scores import (
 from seeft_normalize.schema import AssignStatus, Assignment, Constraint, IntermediateSchema
 
 from .compiler import HeadcountPlan
-from .declarations import ROSTER_PARAMS
+from .declarations import ROSTER_PARAMS, staffed_tasks
 
 IDLE, AWAY = -1, -2  # -3 以下は食事(食事ごとに1つずつ小さくする)
 STEPS = 3_000_000    # 組み替えを試す回数。44th の1日分で約30秒
@@ -103,8 +103,7 @@ class _Search:
         ctx = self.ctx
         self.slots = list(ctx.slots)
         self.people = list(ctx.people.values())
-        self.tasks = [t for t in ctx.tasks.values() 
-                      if t.name not in ctx.status_words and t.task_id not in ctx.meals]
+        self.tasks = staffed_tasks(ctx, self.constraints)
         self.index = {t.task_id: i for i, t in enumerate(self.tasks)}
         self.n_slots = len(self.slots)
         bureaus = {b: i for i, b in enumerate(

@@ -112,7 +112,10 @@ def test_keep_is_not_asked_again_but_contradiction_stays(tmp_path, schema):
     fixed = apply_fixes(schema, got.fixes)
     assert [t.model_dump() for t in fixed.tasks] == [t.model_dump() for t in schema.tasks]
     tabs = build_rows(fixed, diagnose(fixed))
-    assert list(tabs) == ["総務局"] and "前回の回答: 今のままでよい" in tabs["総務局"].rows[0].text
+    assert "前回の回答: 今のままでよい" in tabs["総務局"].rows[0].text
+    # V は人数が空欄。「今のままでよい」では何人か分からないので、もう一度聞く
+    v, = tabs[ALL_TAB].rows
+    assert v.text.startswith("前回の回答: 今のままでよい") and "何名必要か" in v.text
 
 
 def test_dropped_task_needs_nobody(tmp_path, schema):

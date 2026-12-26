@@ -75,6 +75,8 @@ def apply_fixes(schema: IntermediateSchema, fixes: list[Fix]) -> IntermediateSch
             new.is_cross_bureau = new.owner_bureau in cross
         if changes.keys() & {"min_staff", "opt_staff", "max_staff"}:
             new.staff_raw = {**t.staff_raw, "fixed": None}  # 確認済みなので、もう聞かない
+        if f.keep or changes.keys() & {"min_staff", "opt_staff", "max_staff"}:
+            new.staff_from_past = False
         tasks[f.task_id] = new
         log.append({"task_id": f.task_id, "reason": f.reason,
                     "from": {k: getattr(t, k) for k in changes}, "to": changes})

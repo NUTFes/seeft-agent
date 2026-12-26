@@ -14,6 +14,7 @@ from collections.abc import Iterable
 from pathlib import Path
 
 from seeft_eval.config import load_config
+from seeft_eval.context import EvalContext
 from seeft_eval.hard_checks import build_hard_constraints
 from seeft_eval.soft_scores import build_soft_constraints
 from seeft_normalize.schema import Assignment, Constraint, Hardness, IntermediateSchema
@@ -93,6 +94,16 @@ def main() -> None:
     if more:
         print(f"    うち、食事を優先したために増えた分: {more}")
         print("    食事の間に人が足りない業務: " + "、".join(where))
+    if waiting := [t for t in schema.tasks if schema.is_undecided(t)
+                   and not any(a.task_id == t.task_id for a in shift)]:
+        print("  人数が未定なので、誰も割り当てていない業務: " + "、".join(t.name for t in waiting))
+    if guessed := [t for t in schema.tasks if t.staff_from_past]:
+        ctx = EvalContext(schema, shift)
+        placed = {t.task_id: [len(ctx.members.get((t.task_id, s), ())) for s in ctx.active_slots(t)]
+                  for t in guessed}
+        print("  過去の実績を仮の人数にした業務: " + "、".join(
+            f"{t.name}(目安{t.opt_staff}名、割り当て{min(n)}〜{max(n)}名)"
+            for t in guessed if (n := placed[t.task_id])))
     rest = summarize_rest(schema, shift)
     by_bureau = "、".join(f"{b} {n}名" for b, n in rest.overworked.most_common())
     print(f"  休憩を決められた回数取れた人: {rest.targets}名中 {rest.rested}名")

@@ -73,12 +73,8 @@ def _resolve_staff(raw, role: str, owner_bureau, cap: dict[str, int], words: Sta
         if role == "min":
             return opt_fallback if opt_fallback is not None else upper
         return upper  # opt
-    if said(words.effort):  # 財務局: 人数制約なし
-        if role == "min":
-            return opt_fallback or 1
-        if role == "max":
-            return bureau_cap  # 実装上は局人数を上限とする
-        return opt_fallback
+    if said(words.effort):  # 何人かは分からない。最低・適性に数があれば、上限だけがないとみなす
+        return bureau_cap if role == "max" and explicit_max else None
     if said(words.everyone):  # 全体集合: min=opt=max=母集団
         return bureau_cap
     return None  # 未知の非数値
@@ -101,9 +97,9 @@ def normalize_tasks(tasks_csv: Path, people, fmt: SourceFormat, issues: Issues) 
             """空欄は None。書いてあるのに読めない値は、空欄として扱って知らせる。"""
             raw = row.get(key)
             value = parse(raw) if clean(raw) else None
-            # 適性人数の「気合い」は、人数を決めないという意味なので空欄でよい
+            # 「気合い」は質問票で聞くので、ここでは知らせない
             if clean(raw) and value is None and not (
-                    key == "opt_staff" and clean(raw) in fmt.staff_words.effort):
+                    key.endswith("_staff") and clean(raw) in map(clean, fmt.staff_words.effort)):
                 issues.note(f"全タスクの「{label[key]}」に読めない値。空欄として扱う",
                             f"{clean(raw)}({name})")
             return value

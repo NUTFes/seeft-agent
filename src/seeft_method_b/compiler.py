@@ -34,7 +34,7 @@ from ortools.sat.python import cp_model
 from seeft_eval.context import EvalContext
 from seeft_normalize.schema import Constraint, IntermediateSchema
 
-from .declarations import ROSTER_PARAMS
+from .declarations import ROSTER_PARAMS, staffed_tasks
 
 SCALE = 1000  # soft の点を整数にする倍率
 _Row = dict[str, cp_model.IntVar]  # 局 → 人数
@@ -195,7 +195,7 @@ def plan_headcount(schema: IntermediateSchema, constraints: Iterable[Constraint]
     食事がある時間帯は、誰がいつ食べるかと人数配置を1つのモデルで解く。
     食事は必ず全員に入れ、そのうえで不足が最小になる時刻を選ぶ。
     """
-    ctx = EvalContext(schema, [])
+    ctx, constraints = EvalContext(schema, []), list(constraints)
     by_task = defaultdict(list)
     meals = []
     for c in constraints:
@@ -203,9 +203,8 @@ def plan_headcount(schema: IntermediateSchema, constraints: Iterable[Constraint]
             meals.append((ctx.active_slots(ctx.tasks[c.params["task_id"]]), c.params))
         elif c.type not in ALWAYS_ON | ROSTER_PARAMS.keys():
             by_task[c.params["task_id"]].append(c)
-    # 「休憩」などはタスクではなく状態として扱う。食事は宣言があるときだけ、別に扱う
-    active = {t.task_id: set(ctx.active_slots(t)) for t in schema.tasks
-              if t.name not in schema.status_words and t.task_id not in ctx.meals}
+    # 食事は宣言があるときだけ、別に扱う
+    active = {t.task_id: set(ctx.active_slots(t)) for t in staffed_tasks(ctx, constraints)}
     plan = HeadcountPlan()
     bounds: list[tuple[set[str], int]] = []  # (コマ, 不足の下限)
 

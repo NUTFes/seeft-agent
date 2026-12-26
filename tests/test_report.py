@@ -34,20 +34,20 @@ def make_schema(reference="", **task):
     ("PPQQPP", 4, 4, 1.0),   # 参照が空のセルは比べない
 ])
 def test_fidelity(shift, matched, compared, coverage):
-    schema = make_schema("PPQQ")
+    schema = make_schema("PPQQ", opt_staff=1)
     r = run_fidelity(schema, cells(shift), schema.assignments)
     assert (r.matched, r.compared, r.coverage) == (matched, compared, coverage)
     assert r.cell_match == matched / compared
 
 
 def test_fidelity_without_overlap_is_none():
-    schema = make_schema("PP..")
+    schema = make_schema("PP..", opt_staff=1)
     r = run_fidelity(schema, cells("..PP"), schema.assignments)
     assert r.cell_match is None and r.coverage == 0
 
 
 def test_fidelity_ignores_out_of_scope_reference_and_rejects_double_booking():
-    schema = make_schema("ZP")  # Z は対象外のタスク
+    schema = make_schema("ZP", opt_staff=1)  # Z は対象外のタスク
     r = run_fidelity(schema, cells("PP") + cells(".Q"), schema.assignments)
     assert (r.matched, r.compared, r.reference_assigned) == (0, 1, 1)
 
