@@ -42,11 +42,23 @@ words:
 シフトを組む前に、ルールと人数の矛盾や記入漏れを見つけ、局ごとの質問票にします。
 
 ```bash
-uv run python -m seeft_diagnose.diagnose out/intermediate_44th_1日目_晴れ.json --out out/diagnosis.md
+# 記入欄付きの質問票(局ごとに1シート)を作る
+uv run python -m seeft_diagnose.diagnose out/intermediate_44th_1日目_晴れ.json --sheet out/質問票.xlsx
+# 記入済みの質問票を反映して、診断し直す。残った質問は次の質問票になる
+uv run python -m seeft_diagnose.diagnose out/intermediate_44th_1日目_晴れ.json \
+  --answers out/記入済み.xlsx --save-schema out/confirmed.json --sheet out/質問票2.xlsx
 ```
 
+質問票は Excel でも Google スプレッドシートでも記入できます（返すときは .xlsx 形式）。
+局ごとに別々のファイルで返ってきたときは、`--answers` に並べて渡します。
+読めない回答があれば、反映せずに場所をまとめて表示します。
+2回目の回答は、1回目を反映した `confirmed.json` に対して読み込みます。
+
+`--out 診断.md` を付けると、計算の根拠と直し方の候補を含む詳しい結果を出します。
+候補の人数を見ると答えが引っ張られるので、質問票には載せていません。
+
 `--past` を付けると、中間スキーマに入っている過去のシフトとも比べます。
-委員の回答は JSON に書き、`--fixes` で反映して診断し直します（元の CSV は変わりません）。
+質問票を使わずに直すときは、JSON に書いて `--fixes` で反映します（どちらも元の CSV は変わりません）。
 
 ```json
 [{ "task_id": "T001", "min_staff": 3, "reason": "担当局に確認" }]
