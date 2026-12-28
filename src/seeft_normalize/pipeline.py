@@ -64,15 +64,21 @@ def build_schema(data_dir: str | Path, day: str, weather: str = "晴れ",
 
     roster = find_one(data_dir, fmt.files.roster, "名簿", fmt, issues)
     master = find_one(data_dir, fmt.files.tasks, "全タスク", fmt, issues)
-    shift_csv = find_one(data_dir, [p.replace("{weather}", weather) for p in fmt.files.shift.get(day, [])],
-                         "シフト", fmt, issues, required=False)
+    shift_names = fmt.files.shift.get(day, [])
+    find_shift = lambda w: find_one(data_dir, [p.replace("{weather}", w) for p in shift_names],
+                                    "シフト", fmt, issues, required=False)
+    shift_csv, other_csv = find_shift(weather), None  # other_csv は別の天気のシフト
     if shift_csv and weather not in (name := unicodedata.normalize("NFC", shift_csv.name)):
         # 別の天気のシフトを黙って比較の基準にすると、違う業務と比べることになる
         if any(w in name for w in fmt.weathers):
-            issues.note(f"シフトが「{weather}」のものでないので使わない", name)
-            shift_csv = None
+            shift_csv, other_csv = None, shift_csv
         elif weather != fmt.weathers[0]:
             issues.note(f"シフトのファイル名に天気がない。「{weather}」のものとして読む", name)
+    elif not shift_csv and any("{weather}" in p for p in shift_names):
+        other_csv = next(filter(None, (find_shift(w) for w in fmt.weathers if w != weather)), None)
+    if other_csv:
+        issues.note(f"「{weather}」のシフトがない。別の天気のシフトから、不在だけを引き継ぐ",
+                    unicodedata.normalize("NFC", other_csv.name))
     wishes = find_files(data_dir, fmt.files.wishes, fmt.edition)
     if not wishes:
         issues.error("希望のファイルが1つもない。探した名前: " + "、".join(
@@ -90,13 +96,16 @@ def build_schema(data_dir: str | Path, day: str, weather: str = "晴れ",
             issues.note("同じ日に同じ名前のタスクがある。別々のタスクとして扱う", name)
     availability = normalize_availability(
         wishes, people, day, fmt, issues,
-        backfill_names=config.get("availability_backfill_names"), backfill_shift_csv=shift_csv)
+        backfill_names=config.get("availability_backfill_names"), backfill_shift_csv=shift_csv or other_csv)
     assignments, absences = [], 0
     if shift_csv:
         assignments = normalize_assignments(shift_csv, day, people, tasks, tasks_all, fmt, issues)
         absences = apply_shift_absences(availability, assignments)
     else:
         issues.note("組み終わったシフトがない。過去のシフトとの比較はできない")
+        if other_csv:  # 天気が違うと業務も違うので、割り当ては捨てて不在だけを使う
+            absences = apply_shift_absences(availability, normalize_assignments(
+                other_csv, day, people, [], tasks_all, fmt, issues))
 
     known = {a.person_id for a in availability}
     missing = [p for p in people if p.person_id not in known]
