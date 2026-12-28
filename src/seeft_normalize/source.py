@@ -54,13 +54,22 @@ class Words(_Strict):
     standby: StrList
     absent: StrList
     present: StrList
+    late: StrList
     meal: StrList
+
+    def _mentions_present(self, s: str) -> bool:
+        return any(s == w or (len(w) > 1 and w in s) for w in map(clean, self.present))
 
     def says_present(self, cell: str) -> bool:
         """1文字の語(○ など)は完全一致、それ以外は部分一致で見る。"""
         s = clean(cell)
-        return s not in self.absent and any(
-            s == w or (len(w) > 1 and w in s) for w in map(clean, self.present))
+        return s not in self.absent and self._mentions_present(s) and not self.is_mixed(cell)
+
+    def is_mixed(self, cell: str) -> bool:
+        """「就寝のため参加不可」のように、出勤できる語と、できない語か遅刻の語が両方あるか。"""
+        s = clean(cell)
+        return s not in map(clean, [*self.absent, *self.present]) and self._mentions_present(s) and any(
+            w in s for w in map(clean, [*self.absent, *self.late]))
 
 
 class StaffWords(_Strict):

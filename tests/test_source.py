@@ -158,6 +158,7 @@ def test_missing_file_stops(data, name, message):
     ("45th_委員一覧.csv", replaced(ROSTER, "TRUE", "提出済"), "「検便」に読めない値。空欄として扱う(1件): 提出済"),
     ("45th_委員一覧.csv", replaced(ROSTER, "検便", "NG日"), "NG日"),
     ("45th_業務一覧.csv", replaced(TASKS, "1人", "数人"), "「必要人数」に読めない値"),
+    ("45th_業務一覧.csv", replaced(TASKS, "Lv2", "レベル4"), "「レベル」に読めない値。空欄として扱う(1件): レベル4"),
     ("45th_業務一覧.csv", replaced(TASKS, "9:00", "朝9時"), "「開始時間」に読めない値"),
     ("45th_業務一覧.csv", replaced(TASKS, "会計局", "会計"), "管轄が名簿の局にない"),
     ("45th_出勤希望_1日目.csv", wishes(架空一郎={}, 架空二郎={}, 別人={}), "名簿にない名前"),
@@ -186,3 +187,43 @@ def test_mistake_in_the_format_file_stops(data, fmt, message):
 @pytest.mark.parametrize("edition, source", [(41, "41st"), (42, "42nd"), (43, "43rd"), (44, "44th"), (51, "51st")])
 def test_source_name(edition, source):
     assert load_format(edition=edition).source == source
+
+
+@pytest.mark.parametrize("cell, available", [
+    ("就寝", True), ("就寝中", True), ("就寝のため参加不可", False), ("就寝(遅刻)", False)])
+def test_sleeping_with_an_absence_is_not_read_as_present(data, cell, available):
+    save(data / "45th_出勤希望_1日目.csv", wishes(架空一郎={"9:00": cell}, 架空二郎={}, 架空三郎={}))
+    got, = [a.available for a in build_schema(data, "1日目").availability
+            if (a.person_id, a.slot_id) == ("P001", "1日目_12")]
+    assert got == available
+    assert ("両方がある" in warnings(data)) != available
+
+
+def test_min_over_max_without_optimum_is_asked(data):
+    head, desk, *rest = TASKS
+    save(data / "45th_業務一覧.csv", [head, [*desk[:7], "5", "", "3"], *rest], notes=0)
+    assert "最低5・最大3(受付(本部))" in warnings(data)
+    s = build_schema(data, "1日目")
+    assert (s.tasks[0].min_staff, s.tasks[0].max_staff) == (5, 3)  # 推測で直さない
+    assert any("大小が逆(最低5・適性空欄・最大3)" in x for f in diagnose(s) for x in f.facts)
+
+
+def test_effort_as_the_maximum_never_goes_below_the_minimum(data):
+    head, desk, *rest = TASKS
+    save(data / "45th_業務一覧.csv", [head, [*desk[:7], "8", "", "気合い"], *rest], notes=0)
+    t = build_schema(data, "1日目").tasks[0]
+    assert (t.min_staff, t.max_staff) == (8, 8)
+
+
+@pytest.mark.parametrize("pattern, name, used, message", [
+    ("完成_1日目_{weather}.csv", "完成_1日目_晴れ.csv", False, "組み終わったシフトがない"),
+    ("完成_1日目_{weather}.csv", "完成_1日目_雨.csv", True, ""),
+    ("完成_1日目_*.csv", "完成_1日目_晴れ.csv", False, "「雨」のものでないので使わない"),
+    ("完成_1日目.csv", "完成_1日目.csv", True, "ファイル名に天気がない"),
+])
+def test_rainy_day_does_not_use_the_sunny_shift(data, pattern, name, used, message):
+    set_format(data, {**FORMAT, "files": {**FORMAT["files"], "shift": {"1日目": pattern}}})
+    save(data / name, wishes(架空一郎={"9:00": "会計"}, 架空二郎={}, 架空三郎={}))
+    issues = Issues()
+    s = build_schema(data, "1日目", "雨", issues=issues)
+    assert bool(s.assignments) == used and message in "\n".join(issues.warnings)

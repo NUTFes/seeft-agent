@@ -100,6 +100,9 @@ def normalize_availability(
                 else:
                     filled += 1
                     slots[idx] = (False, cell)
+                    if fmt.words.is_mixed(cell):
+                        issues.note("希望に、出勤できる語とできない語の両方がある。出勤できないと読むので確認する",
+                                    f"{clean(cell)}({f.name})")
                     if clean(cell) in _AFFIRMATIVE and cell not in fmt.words.absent:
                         issues.error(
                             f"{f.name}: 希望に「{cell}」がある。空欄以外は出勤できないと読むので、"

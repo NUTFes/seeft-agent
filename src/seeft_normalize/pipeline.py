@@ -11,6 +11,7 @@ import argparse
 import json
 import os
 import sys
+import unicodedata
 from collections import Counter
 from pathlib import Path
 
@@ -63,8 +64,15 @@ def build_schema(data_dir: str | Path, day: str, weather: str = "晴れ",
 
     roster = find_one(data_dir, fmt.files.roster, "名簿", fmt, issues)
     master = find_one(data_dir, fmt.files.tasks, "全タスク", fmt, issues)
-    shift_csv = find_one(data_dir, fmt.files.shift.get(day, []), "シフト", fmt, issues,
-                         required=False)
+    shift_csv = find_one(data_dir, [p.replace("{weather}", weather) for p in fmt.files.shift.get(day, [])],
+                         "シフト", fmt, issues, required=False)
+    if shift_csv and weather not in (name := unicodedata.normalize("NFC", shift_csv.name)):
+        # 別の天気のシフトを黙って比較の基準にすると、違う業務と比べることになる
+        if any(w in name for w in fmt.weathers):
+            issues.note(f"シフトが「{weather}」のものでないので使わない", name)
+            shift_csv = None
+        elif weather != fmt.weathers[0]:
+            issues.note(f"シフトのファイル名に天気がない。「{weather}」のものとして読む", name)
     wishes = find_files(data_dir, fmt.files.wishes, fmt.edition)
     if not wishes:
         issues.error("希望のファイルが1つもない。探した名前: " + "、".join(

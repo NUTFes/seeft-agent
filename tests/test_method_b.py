@@ -67,6 +67,14 @@ def test_level3_uses_only_the_owner_bureau():
     assert plan.shortages == 1 and hard.counts["level_fit"] == 0
 
 
+@pytest.mark.parametrize("level", [2, 3])
+def test_task_owned_by_an_unknown_bureau_does_not_stop_the_rest(level):
+    """タスクマスタの管轄の書き間違い。その業務だけ誰も入れず、ほかは組む。"""
+    placed, plan, hard = solve(make_schema(
+        dict(task_id="T", level=level, min_staff=1, owner_bureau="架空局"), dict(task_id="U", min_staff=2)))
+    assert set(placed.values()) == {"U"} and plan.shortages == hard.total == 1
+
+
 def test_level2_needs_the_owner_bureau():
     task = dict(task_id="T", level=2, opt_staff=3)
     assert len(solve(make_schema(task))[0]) == 3
