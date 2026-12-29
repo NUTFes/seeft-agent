@@ -37,8 +37,9 @@ def build_capacity_dict(people) -> dict[str, int]:
 
 
 def _level(v) -> int | None:
+    """1〜3 以外は読めない値とする。書き間違いで、局の制限が黙って外れるのを防ぐため。"""
     m = _LEVEL_RE.search(clean(v))
-    return int(m.group(1)) if m else None
+    return n if m and (n := int(m.group(1))) in (1, 2, 3) else None
 
 
 def _color(v) -> str | None:
@@ -76,7 +77,7 @@ def _resolve_staff(raw, role: str, owner_bureau, cap: dict[str, int], words: Sta
             return opt_fallback if opt_fallback is not None else upper
         return upper  # opt
     if said(words.effort):  # 何人かは分からない。最低・適性に数があれば、上限だけがないとみなす
-        return bureau_cap if role == "max" and explicit_max else None
+        return max(bureau_cap, explicit_max) if role == "max" and explicit_max else None
     if said(words.everyone):  # 全体集合: min=opt=max=母集団
         return bureau_cap
     return None  # 未知の非数値
@@ -145,6 +146,10 @@ def normalize_tasks(tasks_csv: Path, people, fmt: SourceFormat, issues: Issues) 
                 fixed = {"from": [min_v, opt, max_v],
                          "to": [new_min, opt, new_max]}
                 min_v, max_v = new_min, new_max
+        elif None not in (min_v, max_v) and min_v > max_v:
+            # 適性人数がないと、どちらが正しいか決められない。直さずに質問票で聞く
+            issues.note("全タスクの最低人数が最大人数より多い。このままだと必ず人が足りない",
+                        f"最低{min_v}・最大{max_v}({name})")
 
         start, end = read("start", pad_time), read("end", pad_time)
         if start and end and end < start and end < DAY_START:

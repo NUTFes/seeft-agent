@@ -9,9 +9,9 @@ from openpyxl.styles import PatternFill
 
 from seeft_diagnose.diagnose import diagnose
 from seeft_eval.hard_checks import build_hard_constraints, run_hard_checks
-from seeft_method_b.run import generate_shift
+from seeft_method_b.run import generate_shift, main
 from seeft_normalize.pipeline import build_schema
-from seeft_normalize.source import Issues, SourceError, load_format
+from seeft_normalize.source import Issues, SourceError, WishMarks, load_format
 from seeft_normalize.workbook import Book
 
 FILE = "45th_シフト _ver1.xlsx"
@@ -144,6 +144,21 @@ def test_weather_chooses_the_sheet(tmp_path):
     assert "1日目のシフトのシートがない" in text and "1日目_雨" in text
 
 
+@pytest.mark.parametrize("pattern", ["1日目_{weather}", "1日目_*"])
+def test_rainy_day_takes_only_absences_from_the_sunny_sheet(tmp_path, pattern):
+    """希望が CSV にある年。割り当てと当日の欠席は引き継がない。"""
+    write(tmp_path, cells={("架空 一郎", "9:00"): "受付", ("架空 一郎", "10:00"): "海外",
+                           ("架空 三郎", "9:00"): "体調不良"})
+    (tmp_path / "45th_シフト希望_1日目.csv").write_text(
+        "\n".join(",".join(r) for r in [["名前", *TIMES], *([n, *[""] * len(TIMES)] for n in NAMES)]),
+        encoding="utf-8")
+    fmt = load_format(tmp_path, edition=45)
+    s, warnings = read(tmp_path, weather="雨", wishes_in_shift=WishMarks(note=[], fill=""),
+                       sheets=fmt.sheets.model_copy(update={"shift": {"1日目": [pattern]}}))
+    assert s.assignments == [] and "不在だけを引き継ぐ" in warnings
+    assert away(s) == {("架空 一郎", "10:00"): "シフト本体: 海外"}
+
+
 def test_missing_sheets_are_listed_at_once(tmp_path):
     wb = Workbook()
     wb.active.title = "メンバー"
@@ -224,6 +239,16 @@ def test_person_in_two_bureaus_may_do_the_work_of_either(tmp_path):
 
     first, warnings = read(tmp_path, multi_bureau="first")
     assert first.people[1].bureau == "渉外局" and "最初の局の人とみなす" in warnings
+
+
+def test_bureau_known_only_from_two_bureau_people_is_not_reported_as_unknown(tmp_path, monkeypatch, capsys):
+    """兼任の人しかいない局の業務を「誰も割り当てられない」と知らせない。"""
+    roster = [r if r[1] != "情報局" else [r[0], "執行部", *r[2:]] for r in ROSTER]
+    s, _ = read(write(tmp_path, roster=roster))
+    (tmp_path / "s.json").write_text(s.model_dump_json(), encoding="utf-8")
+    monkeypatch.setattr("sys.argv", ["run", str(tmp_path / "s.json"), "--out", str(tmp_path / "o.json"), "--steps", "0"])
+    main()
+    assert "管轄局が名簿にない" not in capsys.readouterr().out
 
 
 def test_method_b_uses_people_in_two_bureaus(tmp_path):

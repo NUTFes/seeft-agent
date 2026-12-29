@@ -87,7 +87,7 @@ class DeclarationError(ValueError):
 
 def parse_declarations(items: Iterable[dict | Constraint],
                        schema: IntermediateSchema) -> list[Constraint]:
-    tasks = {t.task_id for t in schema.tasks}
+    tasks = {t.task_id: t for t in schema.tasks}
     bureaus = schema.bureaus
     out: list[Constraint] = []
     errors: list[str] = []
@@ -120,9 +120,12 @@ def parse_declarations(items: Iterable[dict | Constraint],
         except ValidationError as e:
             errors += _describe(label, e)
             continue
-        if getattr(params, "task_id", None) not in tasks | {None}:
+        if getattr(params, "task_id", None) not in tasks.keys() | {None}:
             errors.append(f"{label}: task_id「{params.task_id}」は対象のタスクにない")
-        if getattr(params, "owner_bureau", None) not in bureaus | {None}:
+        # タスクマスタの管轄が名簿にないときは、担当できる人がいない業務として解く。
+        # 1件の書き間違いで、全体が作れなくなるのを防ぐため
+        task = tasks.get(getattr(params, "task_id", None))
+        if getattr(params, "owner_bureau", None) not in bureaus | {None, task and task.owner_bureau}:
             errors.append(f"{label}: owner_bureau「{params.owner_bureau}」は名簿にない")
         out.append(c)
     if errors:

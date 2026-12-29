@@ -209,9 +209,9 @@ def _missing(schema: IntermediateSchema, cap: Capacity) -> list[Finding]:
             question = "これでよければ「今のままでよい」、違えば正しい値を答えてください。"
         elif t.min_staff is None:
             facts.append("最低人数が空欄。このままだと、0名でも違反にならない")
-        elif t.opt_staff is not None and t.max_staff is not None \
-                and not t.min_staff <= t.opt_staff <= t.max_staff:
-            facts.append(f"人数の大小が逆(最低{t.min_staff}・適性{t.opt_staff}・最大{t.max_staff})")
+        elif (staffs := [n for n in (t.min_staff, t.opt_staff, t.max_staff) if n is not None]) != sorted(staffs):
+            show = lambda n: "空欄" if n is None else n
+            facts.append(f"人数の大小が逆(最低{t.min_staff}・適性{show(t.opt_staff)}・最大{show(t.max_staff)})")
         if fixed := t.staff_raw.get("fixed"):
             low, opt, high = fixed["from"]
             facts.append(f"元の表で人数の大小が逆だった(最低{low}・適性{opt}・最大{high})ので、"

@@ -158,6 +158,7 @@ def test_missing_file_stops(data, name, message):
     ("46th_委員一覧.csv", replaced(ROSTER, "TRUE", "提出済"), "「検便」に読めない値。空欄として扱う(1件): 提出済"),
     ("46th_委員一覧.csv", replaced(ROSTER, "検便", "NG日"), "NG日"),
     ("46th_業務一覧.csv", replaced(TASKS, "1人", "数人"), "「必要人数」に読めない値"),
+    ("46th_業務一覧.csv", replaced(TASKS, "Lv2", "レベル4"), "「レベル」に読めない値。空欄として扱う(1件): レベル4"),
     ("46th_業務一覧.csv", replaced(TASKS, "9:00", "朝9時"), "「開始時間」に読めない値"),
     ("46th_業務一覧.csv", replaced(TASKS, "会計局", "会計"), "管轄が名簿の局にない"),
     ("46th_出勤希望_1日目.csv", wishes(架空一郎={}, 架空二郎={}, 別人={}), "名簿にない名前"),
@@ -186,3 +187,70 @@ def test_mistake_in_the_format_file_stops(data, fmt, message):
 @pytest.mark.parametrize("edition, source", [(41, "41st"), (42, "42nd"), (43, "43rd"), (44, "44th"), (51, "51st")])
 def test_source_name(edition, source):
     assert load_format(edition=edition).source == source
+
+
+@pytest.mark.parametrize("cell, available", [
+    ("就寝", True), ("就寝中", True), ("就寝のため参加不可", False), ("就寝(遅刻)", False)])
+def test_sleeping_with_an_absence_is_not_read_as_present(data, cell, available):
+    save(data / "46th_出勤希望_1日目.csv", wishes(架空一郎={"9:00": cell}, 架空二郎={}, 架空三郎={}))
+    got, = [a.available for a in build_schema(data, "1日目").availability
+            if (a.person_id, a.slot_id) == ("P001", "1日目_12")]
+    assert got == available
+    assert ("両方がある" in warnings(data)) != available
+
+
+def test_min_over_max_without_optimum_is_asked(data):
+    head, desk, *rest = TASKS
+    save(data / "46th_業務一覧.csv", [head, [*desk[:7], "5", "", "3"], *rest], notes=0)
+    assert "最低5・最大3(受付(本部))" in warnings(data)
+    s = build_schema(data, "1日目")
+    assert (s.tasks[0].min_staff, s.tasks[0].max_staff) == (5, 3)  # 推測で直さない
+    assert any("大小が逆(最低5・適性空欄・最大3)" in x for f in diagnose(s) for x in f.facts)
+
+
+def test_effort_as_the_maximum_never_goes_below_the_minimum(data):
+    head, desk, *rest = TASKS
+    save(data / "46th_業務一覧.csv", [head, [*desk[:7], "8", "", "気合い"], *rest], notes=0)
+    t = build_schema(data, "1日目").tasks[0]
+    assert (t.min_staff, t.max_staff) == (8, 8)
+
+
+@pytest.mark.parametrize("pattern, name, used, message", [
+    ("完成_1日目_{weather}.csv", "完成_1日目_晴れ.csv", False, "組み終わったシフトがない"),
+    ("完成_1日目_{weather}.csv", "完成_1日目_雨.csv", True, ""),
+    ("完成_1日目_*.csv", "完成_1日目_晴れ.csv", False, "組み終わったシフトがない"),
+    ("完成_1日目.csv", "完成_1日目.csv", True, "シフトの名前に天気がない"),
+])
+def test_rainy_day_does_not_use_the_sunny_shift(data, pattern, name, used, message):
+    set_format(data, {**FORMAT, "files": {**FORMAT["files"], "shift": {"1日目": pattern}}})
+    save(data / name, wishes(架空一郎={"9:00": "会計"}, 架空二郎={}, 架空三郎={}))
+    issues = Issues()
+    s = build_schema(data, "1日目", "雨", issues=issues)
+    assert bool(s.assignments) == used and message in "\n".join(issues.warnings)
+
+
+@pytest.mark.parametrize("pattern", ["完成_1日目_{weather}.csv", "完成_1日目_*.csv"])
+def test_rainy_day_takes_only_absences_from_the_sunny_shift(data, pattern):
+    set_format(data, {**FORMAT, "files": {**FORMAT["files"], "shift": {"1日目": pattern}}})
+    # 受付(本部)は晴れだけの業務。雨の対象外でも、不在と取り違えない
+    save(data / "完成_1日目_晴れ.csv", wishes(
+        架空一郎={"9:00": "受付(本部)", "10:00": "バイト"}, 架空二郎={"9:00": "旅行"}, 架空三郎={}))
+    issues = Issues()
+    s = build_schema(data, "1日目", "雨", issues=issues)
+    assert not s.assignments and "不在だけを引き継ぐ" in "\n".join(issues.warnings)
+    off = {}
+    for a in s.availability:
+        if not a.available and (a.reason or "").startswith("シフト本体"):
+            off.setdefault(a.person_id, []).append(a.reason)
+    ids = {p.name: p.person_id for p in s.people}
+    assert off[ids["架空 一郎"]] == ["シフト本体: バイト"]
+    assert len(off[ids["架空 二郎"]]) == len(s.slots)  # 不在しか書かれていない人は1日不参加
+    assert ids["架空 三郎"] not in off
+
+
+def test_rainy_shift_wins_over_absences_in_the_sunny_one(data):
+    set_format(data, {**FORMAT, "files": {**FORMAT["files"], "shift": {"1日目": "完成_1日目_{weather}.csv"}}})
+    save(data / "完成_1日目_晴れ.csv", wishes(架空一郎={"9:00": "会計", "10:00": "バイト"}, 架空二郎={}, 架空三郎={}))
+    save(data / "完成_1日目_雨.csv", wishes(架空一郎={"9:00": "会計"}, 架空二郎={}, 架空三郎={}))
+    s = build_schema(data, "1日目", "雨")
+    assert s.assignments and s.meta["absences_from_shift"] == 0

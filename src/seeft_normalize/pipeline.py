@@ -12,6 +12,7 @@ import argparse
 import json
 import os
 import sys
+import unicodedata
 from collections import Counter
 from pathlib import Path
 
@@ -50,12 +51,31 @@ def _mark_rest_exempt(people, names: list[str], issues: Issues) -> None:
 Source = Path | Sheet
 
 
-def _sources(data_dir: str | Path, day: str, weather: str, fmt: SourceFormat,
-             issues: Issues) -> tuple[Source | None, Source | None, Source | None, list[Source]]:
-    """(名簿, 全タスク, 組み終わったシフト, 希望)"""
+def _pick_shift(find, patterns: list[str], weather: str, fmt: SourceFormat, issues: Issues,
+                required: bool = False):
+    """(その天気のシフト, なければ別の天気のシフト)。find は、パターンに合うファイルかシート名を返す。"""
+    find_for = lambda w, required: find([p.replace("{weather}", w) for p in patterns], required)
+    name_of = lambda x: unicodedata.normalize("NFC", getattr(x, "name", x))
+    shift, other = find_for(weather, required), None
+    if shift and weather not in name_of(shift):
+        # 別の天気のシフトを黙って比較の基準にすると、違う業務と比べることになる
+        if any(w in name_of(shift) for w in fmt.weathers):
+            shift, other = None, shift
+        elif weather != fmt.weathers[0]:
+            issues.note(f"シフトの名前に天気がない。「{weather}」のものとして読む", name_of(shift))
+    elif not shift and not required and any("{weather}" in p for p in patterns):
+        other = next(filter(None, (find_for(w, False) for w in fmt.weathers if w != weather)), None)
+    if other:
+        issues.note(f"「{weather}」のシフトがない。別の天気のシフトから、不在だけを引き継ぐ", name_of(other))
+    return shift, other
+
+
+def _sources(data_dir: str | Path, day: str, weather: str, fmt: SourceFormat, issues: Issues,
+             ) -> tuple[Source | None, Source | None, Source | None, Source | None, list[Source]]:
+    """(名簿, 全タスク, 組み終わったシフト, 別の天気のシフト, 希望)"""
     path = find_one(data_dir, fmt.files.workbook, "Excel", fmt, issues, required=False)
     if issues.errors:
-        return None, None, None, []
+        return None, None, None, None, []
     wishes: list[Source] = []
     if path:
         book = Book(path)
@@ -63,20 +83,25 @@ def _sources(data_dir: str | Path, day: str, weather: str, fmt: SourceFormat,
         roster = table(book.find(fmt.sheets.roster, "名簿", issues))
         master = table(book.find(fmt.sheets.tasks, "全タスク", issues))
         # 希望もこのシートにある年は、なければ組めない
-        title = book.find([p.replace("{weather}", weather) for p in fmt.sheets.shift.get(day, [])],
-                          f"{day}のシフト", issues, required=bool(fmt.wishes_in_shift))
-        shift = book.shift(title) if title else None
+        title, other_title = _pick_shift(
+            lambda patterns, required: book.find(patterns, f"{day}のシフト", issues, required),
+            fmt.sheets.shift.get(day, []), weather, fmt, issues, required=bool(fmt.wishes_in_shift))
+        shift, other = (book.shift(t) if t else None for t in (title, other_title))
         if fmt.wishes_in_shift:
-            return roster, master, shift, [book.wishes(title, fmt.wishes_in_shift, issues)] if title else []
+            marked = title or other_title
+            return roster, master, shift, other, (
+                [book.wishes(marked, fmt.wishes_in_shift, issues)] if marked else [])
     else:
         roster = find_one(data_dir, fmt.files.roster, "名簿", fmt, issues)
         master = find_one(data_dir, fmt.files.tasks, "全タスク", fmt, issues)
-        shift = find_one(data_dir, fmt.files.shift.get(day, []), "シフト", fmt, issues, required=False)
+        shift, other = _pick_shift(
+            lambda patterns, required: find_one(data_dir, patterns, "シフト", fmt, issues, required),
+            fmt.files.shift.get(day, []), weather, fmt, issues)
     wishes += find_files(data_dir, fmt.files.wishes, fmt.edition)
     if not wishes:
         issues.error("希望のファイルが1つもない。探した名前: " + "、".join(
             p.replace("{edition}", str(fmt.edition)) for p in fmt.files.wishes))
-    return roster, master, shift, wishes
+    return roster, master, shift, other, wishes
 
 
 def build_schema(data_dir: str | Path, day: str, weather: str = "晴れ",
@@ -95,7 +120,7 @@ def build_schema(data_dir: str | Path, day: str, weather: str = "晴れ",
         if value not in known:
             issues.error(f"{label}の指定「{value}」が、知っているもの({'・'.join(known)})でない")
 
-    roster, master, shift, wishes = _sources(data_dir, day, weather, fmt, issues)
+    roster, master, shift, other, wishes = _sources(data_dir, day, weather, fmt, issues)
 
     people = normalize_persons(roster, fmt, issues) if roster else []
     _mark_rest_exempt(people, config.get("rest_exempt_names", []), issues)
@@ -109,7 +134,7 @@ def build_schema(data_dir: str | Path, day: str, weather: str = "晴れ",
             issues.note("同じ日に同じ名前のタスクがある。別々のタスクとして扱う", name)
     availability = normalize_availability(
         wishes, people, day, fmt, issues,
-        backfill_names=config.get("availability_backfill_names"), backfill_shift_csv=shift)
+        backfill_names=config.get("availability_backfill_names"), backfill_shift_csv=shift or other)
     assignments, absences = [], 0
     if shift:
         assignments = normalize_assignments(shift, day, people, tasks, tasks_all, fmt, issues)
@@ -119,6 +144,9 @@ def build_schema(data_dir: str | Path, day: str, weather: str = "晴れ",
     if not any(a.status == AssignStatus.assigned for a in assignments):
         assignments = []
         issues.note("組み終わったシフトがない。過去のシフトとの比較はできない")
+    if other:  # 天気が違うと業務も違うので、割り当ては捨てて不在だけを使う
+        absences = apply_shift_absences(availability, normalize_assignments(
+            other, day, people, [], tasks_all, fmt, issues), fmt.words.absent_on_day)
 
     known = {a.person_id for a in availability}
     missing = [p for p in people if p.person_id not in known]
