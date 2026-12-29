@@ -88,7 +88,7 @@ class DeclarationError(ValueError):
 def parse_declarations(items: Iterable[dict | Constraint],
                        schema: IntermediateSchema) -> list[Constraint]:
     tasks = {t.task_id: t for t in schema.tasks}
-    bureaus = {p.bureau for p in schema.people}
+    bureaus = schema.bureaus
     out: list[Constraint] = []
     errors: list[str] = []
     seen: set[str] = set()

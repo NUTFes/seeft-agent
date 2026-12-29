@@ -138,16 +138,16 @@ def test_table_marks_what_needs_confirmation(tmp_path):
 
 def test_pipeline_takes_last_years_shift(data):  # noqa: F811
     tasks = [r if r[0] != "会計" else [*r[:7], "", "", ""] for r in TASKS]
-    save(data / "45th_業務一覧.csv", tasks)
+    save(data / "46th_業務一覧.csv", tasks)
     assert build_schema(data, "1日目").tasks[1].past_staff is None  # 過去のシフトがない
-    save(data / "45th_完成_1日目.csv", wishes(架空三郎=dict.fromkeys(["9:00", "9:15", "9:30"], "会計")))
+    save(data / "46th_完成_1日目.csv", wishes(架空三郎=dict.fromkeys(["9:00", "9:15", "9:30"], "会計")))
     past = build_schema(data, "1日目")
-    (data / "45th_完成_1日目.csv").unlink()
+    (data / "46th_完成_1日目.csv").unlink()
     t = build_schema(data, "1日目", past=past).tasks[1]
-    assert (t.opt_staff, t.staff_from_past, t.past_staff.source) == (1, True, "45th")
+    assert (t.opt_staff, t.staff_from_past, t.past_staff.source) == (1, True, "46th")
     with pytest.raises(SourceError, match="別の日"):
         build_schema(data, "2日目", past=past)
-    save(data / "45th_業務一覧.csv", [["新会計" if c == "会計" else c for c in r] for r in tasks])
+    save(data / "46th_業務一覧.csv", [["新会計" if c == "会計" else c for c in r] for r in tasks])
     issues = Issues()
     build_schema(data, "1日目", issues=issues, past=past)
     assert "同じ名前の業務もない(1件): 新会計" in "\n".join(issues.warnings)

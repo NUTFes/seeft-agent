@@ -53,7 +53,7 @@ def apply_fixes(schema: IntermediateSchema, fixes: list[Fix]) -> IntermediateSch
     tasks = {t.task_id: t for t in schema.tasks}
     log = list(schema.meta.get("rule_fixes", []))
     cross = cross_bureaus(schema)
-    owners = cross | {p.bureau for p in schema.people}
+    owners = cross | schema.bureaus
     for f in fixes:
         if f.task_id not in tasks:
             raise ValueError(f"修正の task_id が対象のタスクにない: {f.task_id}")

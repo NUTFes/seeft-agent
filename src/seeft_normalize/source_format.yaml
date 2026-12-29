@@ -1,4 +1,5 @@
-# 元データ(CSV)の書式。既定は 44th の形。
+# 元データの書式。既定は 44th の形(CSV)。
+# formats/<回>.yaml があれば、その回を読むときに自動で重ねる(45th は .xlsx 1つ)。
 # 別の年で違うところだけを書いた YAML を、データと同じ場所に format.yaml として置くと上書きできる。
 # 例(列名が変わった年):
 #   edition: 45
@@ -10,6 +11,8 @@ edition: 44            # 現役の回。役職の年度(43rd局長 など)の判
 
 # ファイル名のパターン。{edition} は回、{weather} は天気(shift だけ)、? は1文字、* は任意の文字列
 files:
+  # 1つの .xlsx にまとまっている年。あればこちらを使い、下の CSV は探さない
+  workbook: ["{edition}??_シフト*.xlsx"]
   roster: ["{edition}??_シフト_ver*名簿.csv"]
   tasks: ["{edition}??_シフト_ver*全タスク.csv"]
   wishes: ["*{edition}??_*シフト希望*.csv"]
@@ -18,9 +21,28 @@ files:
     2日目: ["{edition}??_シフト_ver*2日目_{weather}.csv"]
     準備日: ["{edition}??_シフト_ver*準備日.csv"]
 
+# workbook を使うときのシート名。{weather} は天気
+sheets:
+  roster: [名簿]
+  tasks: [全タスク]
+  shift:
+    準々備日: [準々備日]
+    準備日: [準備日]
+    1日目: ["1日目_{weather}"]
+    2日目: ["2日目_{weather}"]
+    片付け日: [片付け日]
+# workbook のシフト表に書かれた希望の印。どちらかがあるコマは出勤できないと読む。
+# どちらも空なら、希望は files.wishes の CSV から読む
+wishes_in_shift:
+  note: []            # セルのメモが、この語で始まる
+  fill: ""            # 空欄のセルがこの色(#RRGGBB)で塗られている
+
 days: [準々備日, 準備日, 1日目, 2日目, 片付け日]
 weathers: [晴れ, 雨]
 cross_bureaus: [執行部, 実行委員]   # 局をまたぐ業務の管轄
+# 名簿の局が「渉外局, 情報局」のように2つ以上ある人。
+# all = どの局の業務にも入れる / first = 最初に書かれた局の人とみなす
+multi_bureau: all
 
 # 項目 → 列名の候補。見出しの行は自動で探す
 columns:
@@ -61,6 +83,8 @@ words:
   break: [休憩]
   standby: [院講待機]
   absent: [不可, おやすみ, いない, 参加不可]   # 先頭の語は、シフト表に書き出すときにも使う
+  # 当日の欠席。シフトを組む時点では分からないので、組むときは出勤できる人として扱う
+  absent_on_day: []
   present: [就寝]       # 希望に書かれていても出勤できるとみなす語(1文字の語は完全一致、他は部分一致)
   # present と一緒に書かれていたら、出勤できると読まずに知らせる語(部分一致)。absent の語も同じ扱い
   late: [遅刻, 遅れ]

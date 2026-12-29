@@ -13,7 +13,7 @@ from collections import Counter
 from dataclasses import dataclass
 
 from seeft_eval.context import EvalContext
-from seeft_normalize.schema import IntermediateSchema, Task
+from seeft_normalize.schema import IntermediateSchema, Task, split_bureaus
 
 ALL = "全体"
 
@@ -39,12 +39,15 @@ class Capacity:
         index = {sid: i for i, sid in enumerate(slots)}
         tasks = {t.task_id: t for t in schema.tasks if t.name not in schema.status_words
                  and not schema.is_meal(t)}
-        present = Counter((p.bureau, i) for p in schema.people for sid, i in index.items()
-                          if (p.person_id, sid) not in ctx.unavailable)
-        bureaus = sorted({p.bureau for p in schema.people}
+        here = [(p, i) for p in schema.people for sid, i in index.items()
+                if (p.person_id, sid) not in ctx.unavailable]
+        # 兼任の人は、どの局にも数える。局ごとの不足を、実際より多く言わないため
+        present = Counter((b, i) for p, i in here for b in split_bureaus(p.bureau))
+        everyone = Counter(i for _, i in here)
+        bureaus = sorted(schema.bureaus
                          | {t.owner_bureau for t in tasks.values() if only_owner(t)})
         have = {b: [present[b, i] for i in range(len(slots))] for b in bureaus}
-        have[ALL] = [sum(have[b][i] for b in bureaus) for i in range(len(slots))]
+        have[ALL] = [everyone[i] for i in range(len(slots))]
         return cls(slots, {tid: {index[s] for s in ctx.active_slots(t)}
                            for tid, t in tasks.items()}, tasks, have)
 

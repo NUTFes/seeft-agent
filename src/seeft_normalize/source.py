@@ -1,4 +1,4 @@
-"""元データ(CSV)の書式と読み込み。
+"""元データの書式と、表の読み込み。
 
 年によって列名やファイル名が変わりうる。変わったときに、黙って読み飛ばしたり
 空欄扱いにしたりせず、何が違うかを Issues に集めて一度に知らせる。
@@ -12,10 +12,11 @@ import re
 import unicodedata
 from collections import defaultdict
 from collections.abc import Mapping
+from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from importlib.resources import files
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
 import pandas as pd
 import yaml
@@ -43,16 +44,32 @@ class _Strict(BaseModel):
 
 
 class Files(_Strict):
+    workbook: StrList
     roster: StrList
     tasks: StrList
     wishes: StrList
     shift: dict[str, StrList]
 
 
+class Sheets(_Strict):
+    roster: StrList
+    tasks: StrList
+    shift: dict[str, StrList]
+
+
+class WishMarks(_Strict):
+    note: StrList
+    fill: str = Field(pattern=r"^(#[0-9a-fA-F]{6})?$")
+
+    def __bool__(self) -> bool:
+        return bool(self.note or self.fill)
+
+
 class Words(_Strict):
     break_: StrList = Field(alias="break")
     standby: StrList
     absent: StrList
+    absent_on_day: StrList
     present: StrList
     late: StrList
     meal: StrList
@@ -81,9 +98,12 @@ class StaffWords(_Strict):
 class SourceFormat(_Strict):
     edition: int
     files: Files
+    sheets: Sheets
+    wishes_in_shift: WishMarks
     days: StrList
     weathers: StrList
     cross_bureaus: StrList
+    multi_bureau: Literal["all", "first"]
     columns: dict[str, dict[str, StrList]]
     words: Words
     staff_words: StaffWords
@@ -94,6 +114,14 @@ class SourceFormat(_Strict):
         n = self.edition
         suffix = "th" if n % 100 in (11, 12, 13) else {1: "st", 2: "nd", 3: "rd"}.get(n % 10, "th")
         return f"{n}{suffix}"
+
+
+@dataclass
+class Sheet:
+    """CSV 以外から読んだ表。CSV の Path の代わりに渡す。"""
+    name: str
+    rows: list[list[str | None]]
+    marked: bool = False  # 「参加不可」などの印から作った希望。書かれた理由の意味は疑わなくてよい
 
 
 class UnreadableFile(ValueError):
@@ -145,14 +173,18 @@ def _merge(base: dict, extra: Mapping) -> dict:
 
 def load_format(data_dir: str | Path | None = None, path: str | Path | None = None,
                 edition: int | None = None) -> SourceFormat:
-    """既定の書式に、データの場所の format.yaml(または path)の内容を上書きする。"""
+    """既定の書式に、回ごとの formats/<回>.yaml、データの場所の format.yaml(または path)を順に重ねる。"""
     data = yaml.safe_load(
         files("seeft_normalize").joinpath("source_format.yaml").read_text(encoding="utf-8"))
     known = {kind: set(keys) for kind, keys in data["columns"].items()}
     if path is None and data_dir is not None and (Path(data_dir) / FORMAT_FILE).exists():
         path = Path(data_dir) / FORMAT_FILE
-    if path is not None:
-        data = _merge(data, yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {})
+    own = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {} if path is not None else {}
+    bundled = files("seeft_normalize").joinpath(
+        f"formats/{edition or own.get('edition', data['edition'])}.yaml")
+    if bundled.is_file():
+        data = _merge(data, yaml.safe_load(bundled.read_text(encoding="utf-8")))
+    data = _merge(data, own)
     if edition is not None:
         data["edition"] = edition
     try:
@@ -215,7 +247,16 @@ def find_one(data_dir: str | Path, patterns: list[str], label: str, fmt: SourceF
     return None
 
 
-def _read_raw(path: Path) -> pd.DataFrame:
+def _frame(rows: list[list]) -> pd.DataFrame:
+    # 注意書きの行など、列数の足りない行は空欄で埋める
+    width = max(map(len, rows), default=0)
+    return pd.DataFrame([[c if c and c.strip() else None for c in r] + [None] * (width - len(r))
+                         for r in rows], dtype=object)
+
+
+def _read_raw(path: Path | Sheet) -> pd.DataFrame:
+    if isinstance(path, Sheet):
+        return _frame(path.rows)
     for encoding in ("utf-8-sig", "cp932"):
         try:
             with open(path, encoding=encoding, newline="") as f:
@@ -225,22 +266,18 @@ def _read_raw(path: Path) -> pd.DataFrame:
             continue
     else:
         raise UnreadableFile(f"{path.name}: 文字コードが UTF-8 でも Shift_JIS でもない")
-    # 注意書きの行など、列数の足りない行は空欄で埋める
-    width = max(map(len, rows), default=0)
-    return pd.DataFrame([[c if c.strip() else None for c in r] + [None] * (width - len(r))
-                         for r in rows], dtype=object)
+    return _frame(rows)
 
 
-def read_table(path: Path, kind: str, fmt: SourceFormat, issues: Issues,
-               raw: pd.DataFrame | None = None) -> pd.DataFrame | None:
+def read_table(path: Path | Sheet, kind: str, fmt: SourceFormat,
+               issues: Issues) -> pd.DataFrame | None:
     """見出しの行を探して読み、列名を項目名(name, bureau など)に直す。
 
     時刻の列は HH:MM にする。必要な列がなければ issues に書いて None を返す。
-    raw は、CSV 以外から読んだ表をそのまま渡すとき。
     """
     aliases = {_squash(a): key for key, names in fmt.columns[kind].items() for a in names}
     try:
-        raw = _read_raw(path) if raw is None else raw
+        raw = _read_raw(path)
     except UnreadableFile as e:
         issues.error(str(e))
         return None

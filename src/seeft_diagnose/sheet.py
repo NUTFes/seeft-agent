@@ -20,7 +20,7 @@ from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.worksheet.datavalidation import DataValidation
 
-from seeft_normalize.schema import IntermediateSchema, Task
+from seeft_normalize.schema import IntermediateSchema, Task, belongs
 from seeft_normalize.source import clean, pad_time
 
 from .capacity import ALL, Capacity
@@ -84,7 +84,7 @@ def build_rows(schema: IntermediateSchema, findings: list[Finding]) -> dict[str,
     cap = Capacity.of(schema)
     tasks = {t.task_id: t for t in schema.tasks}  # cap.tasks には食事が入っていない
     index = {sid: i for i, sid in enumerate(cap.slots)}
-    bureaus = {p.bureau for p in schema.people}
+    bureaus = schema.bureaus
     answers = last_answers(schema)
     tabs: dict[str, dict[str, Row]] = defaultdict(dict)
     shortages: dict[str, list[str]] = defaultdict(list)
@@ -137,7 +137,7 @@ def build_rows(schema: IntermediateSchema, findings: list[Finding]) -> dict[str,
     known = {a.person_id for a in schema.availability}
     for bureau in sorted(bureaus):
         if lost := [p.name for p in schema.people
-                    if p.bureau == bureau and p.person_id not in known]:
+                    if belongs(p.bureau, bureau) and p.person_id not in known]:
             add_open(bureau, f"希望データがない人が{len(lost)}名いる",
                      f"【{KINDS['missing']}】{'、'.join(lost)}。このままだと、全時間帯で出勤できるとみなす。"
                      "希望を再提出してもらえますか？")
@@ -184,7 +184,7 @@ def write_sheet(path: str | Path, schema: IntermediateSchema,
                 findings: list[Finding]) -> dict[str, int]:
     """質問票を書き、シートごとの質問数を返す。"""
     tabs = build_rows(schema, findings)
-    owners = sorted({p.bureau for p in schema.people}) + sorted(cross_bureaus(schema))
+    owners = sorted(schema.bureaus) + sorted(cross_bureaus(schema))
     scope = schema.meta.get("scope", {})
     label = " ".join(x for x in (schema.meta.get("source"), scope.get("day"),
                                  scope.get("weather")) if x)
@@ -389,7 +389,7 @@ def _read_row(cells: dict, t: Task, owners: set[str], is_meal: bool) -> tuple[di
 def read_answers(paths, schema: IntermediateSchema) -> Answers:
     """記入済みの質問票を読む。誤りは全部集めてから AnswerError で知らせる。"""
     tasks = {t.task_id: t for t in schema.tasks}
-    owners = {p.bureau for p in schema.people} | cross_bureaus(schema)
+    owners = schema.bureaus | cross_bureaus(schema)
     fixes: dict[str, Fix] = {}
     asked: dict[str, str] = {}
     adjusted, notes, errors = [], [], []

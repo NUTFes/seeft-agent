@@ -94,9 +94,8 @@ def main() -> None:
     if more:
         print(f"    うち、食事を優先したために増えた分: {more}")
         print("    食事の間に人が足りない業務: " + "、".join(where))
-    bureaus = {p.bureau for p in schema.people}
     if orphans := [t for t in schema.tasks if any(c.type == "level_fit" and c.params["task_id"] == t.task_id
-                                                 and c.params["owner_bureau"] not in bureaus for c in constraints)]:
+                                                 and c.params["owner_bureau"] not in schema.bureaus for c in constraints)]:
         print("  管轄局が名簿にないので、誰も割り当てられない業務: "
               + "、".join(f"{t.name}({t.owner_bureau})" for t in orphans))
     if waiting := [t for t in schema.tasks if schema.is_undecided(t)

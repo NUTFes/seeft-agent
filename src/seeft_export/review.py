@@ -15,11 +15,9 @@ import difflib
 import sys
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
-from datetime import datetime, timedelta
 from itertools import groupby
 from pathlib import Path
 
-import pandas as pd
 from openpyxl import load_workbook
 
 from seeft_eval.config import load_config
@@ -29,7 +27,8 @@ from seeft_eval.report import load_pins, load_shift, save_shift
 from seeft_eval.soft_scores import is_rest_exempt, rest_pattern, run_soft_scores
 from seeft_normalize.schema import Assignment, AssignStatus, IntermediateSchema, Task
 from seeft_normalize.source import (
-    Issues, clean, load_format, match_names, name_key, pad_time, read_table, time_columns)
+    Issues, Sheet, clean, load_format, match_names, name_key, pad_time, read_table, time_columns)
+from seeft_normalize.workbook import sheet_rows
 
 from .table import (
     FROM_SHIFT, PEOPLE_SHEET, WRITERS, ShiftTable, add_out_argument, check_new_files, short_time)
@@ -50,31 +49,14 @@ class TableError(ValueError):
 
 # ---- 読み込み ----
 
-def _text(v) -> str | None:
-    if isinstance(v, datetime):
-        v = v.time()  # 見出しの 6:00 が、日付付きの時刻に変わっていることがある
-    elif isinstance(v, timedelta):
-        v = f"{v.seconds // 3600}:{v.seconds // 60 % 60:02d}"
-    return None if v is None or not str(v).strip() else str(v)
-
-
-def _sheet_rows(ws) -> list[list[str | None]]:
-    rows = [[_text(v) for v in r] for r in ws.iter_rows(values_only=True)]
-    for area in ws.merged_cells.ranges:  # 結合したセルは、左上にしか値がない
-        for r in range(area.min_row - 1, area.max_row):
-            for c in range(area.min_col - 1, area.max_col):
-                rows[r][c] = rows[area.min_row - 1][area.min_col - 1]
-    return rows
-
-
-def _read_xlsx(path: Path, name_headers: set[str]) -> pd.DataFrame:
+def _read_xlsx(path: Path, name_headers: set[str]) -> Sheet:
     try:
         wb = load_workbook(path, data_only=True)
     except Exception as e:  # openpyxl は壊れ方によって違う例外を出す
         raise TableError([f"{path.name}: Excel ファイル(.xlsx)として開けない({type(e).__name__})"]) from e
     found = {}
     for ws in wb.worksheets:
-        rows = _sheet_rows(ws)
+        rows = sheet_rows(ws)
         if any(name_headers & {clean(c) for c in r} and any(map(pad_time, r)) for r in rows[:10]):
             found[ws.title] = rows
     if len(found) > 1 and PEOPLE_SHEET in found:
@@ -83,8 +65,7 @@ def _read_xlsx(path: Path, name_headers: set[str]) -> pd.DataFrame:
         raise TableError([f"{path.name}: シフト表のシートが{len(found)}枚あり、どれを読むか決められない: "
                           + "、".join(found) if found else
                           f"{path.name}: シフト表(「名前」と時刻の見出しがある)のシートが見つからない"])
-    rows = next(iter(found.values()))
-    return pd.DataFrame(rows, dtype=object)
+    return Sheet(path.name, next(iter(found.values())))
 
 
 def read_edited(path: str | Path, schema: IntermediateSchema,
@@ -92,9 +73,9 @@ def read_edited(path: str | Path, schema: IntermediateSchema,
     """直した表を割り当てに戻す。before は、その表を書き出したときのシフト。"""
     path, before = Path(path), list(before)
     fmt, issues = load_format(), Issues()
-    raw = (_read_xlsx(path, {clean(a) for a in fmt.columns["grid"]["name"]})
-           if path.suffix.lower() == ".xlsx" else None)
-    df = read_table(path, "grid", fmt, issues, raw)
+    source = (_read_xlsx(path, {clean(a) for a in fmt.columns["grid"]["name"]})
+              if path.suffix.lower() == ".xlsx" else path)
+    df = read_table(source, "grid", fmt, issues)
     if df is None:
         raise TableError(issues.errors)
     cols = time_columns(df)

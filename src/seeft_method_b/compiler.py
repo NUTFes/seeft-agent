@@ -32,7 +32,7 @@ from math import ceil
 from ortools.sat.python import cp_model
 
 from seeft_eval.context import EvalContext
-from seeft_normalize.schema import Constraint, IntermediateSchema
+from seeft_normalize.schema import Constraint, IntermediateSchema, belongs
 
 from .declarations import ROSTER_PARAMS, staffed_tasks
 
@@ -108,12 +108,12 @@ def _staff_opt(c: Constraint, m: _Model, row: _Row) -> None:
 
 def _level_fit(c: Constraint, m: _Model, row: _Row) -> None:
     owner = c.params["owner_bureau"]
-    others = sum(x for b, x in row.items() if b != owner)
+    others = sum(x for b, x in row.items() if not belongs(b, owner))
     if c.params["level"] == 3:
         m.cp.add(others == 0)
     else:  # L2: 担当局の人がいなければ、ほかの局の人も置かない
         attended = m.cp.new_bool_var("")
-        m.cp.add(sum(x for b, x in row.items() if b == owner) >= attended)
+        m.cp.add(sum(x for b, x in row.items() if belongs(b, owner)) >= attended)
         m.cp.add(others <= m.size * attended)
 
 

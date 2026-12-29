@@ -31,7 +31,7 @@ from seeft_eval.config import load_config
 from seeft_eval.context import EvalContext
 from seeft_eval.soft_scores import (
     REST_SLOTS, is_rest_exempt, move_rule, rest_pattern, strain)
-from seeft_normalize.schema import AssignStatus, Assignment, Constraint, IntermediateSchema
+from seeft_normalize.schema import AssignStatus, Assignment, Constraint, IntermediateSchema, belongs
 
 from .compiler import HeadcountPlan
 from .declarations import ROSTER_PARAMS, staffed_tasks
@@ -106,10 +106,9 @@ class _Search:
         self.tasks = staffed_tasks(ctx, self.constraints)
         self.index = {t.task_id: i for i, t in enumerate(self.tasks)}
         self.n_slots = len(self.slots)
-        bureaus = {b: i for i, b in enumerate(
-            sorted({p.bureau for p in self.people} | {t.owner_bureau or "" for t in self.tasks}))}
+        bureaus = {b: i for i, b in enumerate(sorted({p.bureau for p in self.people}))}
         self.bureau = [bureaus[p.bureau] for p in self.people]
-        self.owner = [bureaus[t.owner_bureau or ""] for t in self.tasks]
+        owner = [t.owner_bureau for t in self.tasks]
 
         at = {sid: s for s, sid in enumerate(self.slots)}
         self.active = [[at[sid] for sid in ctx.active_slots(t)] for t in self.tasks]
@@ -134,9 +133,11 @@ class _Search:
                 self.max_staff[i] = min(self.max_staff[i], c.params["n"])
             elif c.type == "level_fit":
                 self.level[i] = c.params["level"]
-                self.owner[i] = bureaus[c.params["owner_bureau"]]
+                owner[i] = c.params["owner_bureau"]
             elif c.type == "staff_opt" and c.params["n"]:
                 target[i] = (c.params["n"], c.weight)
+        # 局 × タスク → その局の人が担当局の人か
+        self.own = [[belongs(b, o) for o in owner] for b in bureaus]
         total = sum(w * len(self.active[i]) for i, (_, w) in target.items()) or 1
         # 人数 → S2 のペナルティ
         self.staff_cost = []
@@ -200,7 +201,7 @@ class _Search:
             for s, v in enumerate(row):
                 if v >= 0:
                     self.count[v][s] += 1
-                    self.owners[v][s] += self.bureau[p] == self.owner[v]
+                    self.owners[v][s] += self.own[self.bureau[p]][v]
                     self.stay[v][s] += s + 1 < self.n_slots and row[s + 1] == v
         self.floor = [[min(self.min_staff[t], c) for c in row] for t, row in enumerate(self.count)]
 
@@ -298,10 +299,9 @@ class _Search:
         """タスク t で局 leaving の1人が局 joining の人に代わってもよいか。"""
         if leaving == joining or self.level[t] == 1:
             return True
-        owner = self.owner[t]
         if self.level[t] == 3:
-            return joining == owner
-        return leaving != owner or self.owners[t][s] > 1
+            return self.own[joining][t]
+        return not self.own[leaving][t] or self.own[joining][t] or self.owners[t][s] > 1
 
     def try_swap(self, p: int, q: int, a: int, b: int, limit: float) -> bool:
         """2人の [a, b) を入れ替える。人数は変わらない。ペナルティの増加が limit 以下なら採る。"""
@@ -347,9 +347,9 @@ class _Search:
             for i, (x, y) in enumerate(zip(sp, sq), a):
                 if x != y:
                     if x >= 0:
-                        self.owners[x][i] += (bq == self.owner[x]) - (bp == self.owner[x])
+                        self.owners[x][i] += self.own[bq][x] - self.own[bp][x]
                     if y >= 0:
-                        self.owners[y][i] += (bp == self.owner[y]) - (bq == self.owner[y])
+                        self.owners[y][i] += self.own[bp][y] - self.own[bq][y]
         for (t, s), d in moved.items():
             self.stay[t][s] += d
         return True
@@ -366,14 +366,14 @@ class _Search:
                 n = self.count[x][s]
                 if n <= self.floor[x][s]:
                     return False
-                if self.level[x] == 2 and bureau == self.owner[x] and n > 1 == self.owners[x][s]:
+                if self.level[x] == 2 and self.own[bureau][x] and n > 1 == self.owners[x][s]:
                     return False
                 delta += self.staff_cost[x][n - 1] - self.staff_cost[x][n]
             if t >= 0:
                 n = self.count[t][s]
                 if not self.open[t][s] or n >= self.max_staff[t]:
                     return False
-                if self.level[t] != 1 and bureau != self.owner[t] \
+                if self.level[t] != 1 and not self.own[bureau][t] \
                         and (self.level[t] == 3 or not self.owners[t][s]):
                     return False
                 delta += self.staff_cost[t][n + 1] - self.staff_cost[t][n]
@@ -394,7 +394,7 @@ class _Search:
             return False
         for (v, s), (n, k) in after.items():
             self.count[v][s], self.stay[v][s] = n, k
-            if bureau == self.owner[v]:
+            if self.own[bureau][v]:
                 self.owners[v][s] += (new[s] == v) - (row[s] == v)
         return True
 

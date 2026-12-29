@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from .schema import Gender, Person, TentSkill
+from .schema import Gender, Person, TentSkill, split_bureaus
 from .source import Issues, SourceFormat, clean, name_key, read_table
 
 _SPLIT = re.compile(r"[・、,，\s]+")
@@ -33,6 +33,10 @@ def role_pattern(bureaus) -> re.Pattern:
         r"^(?:(?P<year>\d+)(?:st|nd|rd|th))?"
         rf"(?:(?:{names})局?)?"
         r"(?P<role>副?委員長|副?局長|部門長)$")
+
+
+# 「学内募金部門長」のように、局名でない語が付いた役職。元・次期のものは現職とみなさない
+_OTHER_LEAD = re.compile(r"^(?!元|前|旧|次)\D*?(?P<role>副?委員長|部門長)$")
 
 
 def _lookup(table: dict, v, label: str, issues: Issues, default=None):
@@ -100,6 +104,9 @@ def _parse_roles(remark, dept_role_tokens: list[str], roles_re: re.Pattern,
     for tok in remark_tokens + dept_role_tokens:
         parsed = _parse_role_token(tok, roles_re)
         if parsed is None:
+            if m := _OTHER_LEAD.match(tok):
+                out["is_current_lead"] = True
+                tok = m["role"]
             # 備考にある役職以外の語。年度付きは現職ロールに数えない
             if not _YEAR_PREFIX.match(tok) and tok not in out["role"]:
                 out["role"].append(tok)
@@ -130,7 +137,11 @@ def normalize_persons(roster_csv: Path, fmt: SourceFormat, issues: Issues) -> li
     for key, n in Counter(df["name"].map(name_key)).items():
         if n > 1:
             issues.error(f"{roster_csv.name}: 同じ名前が{n}行ある。希望を誰のものか決められない: {key}")
-    roles_re = role_pattern({str(b).strip() for b in df["bureau"]})
+    roles_re = role_pattern({b for x in df["bureau"] for b in split_bureaus(str(x))})
+    bureau = lambda v: split_bureaus(str(v))[:1 if fmt.multi_bureau == "first" else None]
+    if several := [f"{'、'.join(b)}" for v in df["bureau"] if len(b := split_bureaus(str(v))) > 1]:
+        issues.note("名簿の局が2つ以上ある人。" + ("最初の局の人とみなす" if fmt.multi_bureau == "first" else
+                                       "どの局の業務にも入れるとみなす"), f"{len(several)}人")
     flag = lambda row, key: _lookup(_TRISTATE, row.get(key), fmt.columns["roster"][key][0], issues)
 
     people: list[Person] = []
@@ -143,7 +154,7 @@ def normalize_persons(roster_csv: Path, fmt: SourceFormat, issues: Issues) -> li
         people.append(Person(
             person_id=f"P{i + 1:03d}",
             name=_norm_name(row["name"]),
-            bureau=str(row["bureau"]).strip(),
+            bureau=", ".join(bureau(row["bureau"])),
             affiliations=affiliations,
             dept_raw=_text(row.get("dept")),
             grade=grade,
