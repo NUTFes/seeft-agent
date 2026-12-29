@@ -1,8 +1,9 @@
 """正規化レイヤー統合パイプライン。
 
-1日分 × 全局 × 1天気の元データ(CSV)を中間スキーマJSONへ変換する。
-元データの書式は source_format.yaml(既定は 44th)と、データの場所の format.yaml で決まる。
-組み終わったシフトのCSVは、なくてもよい(これから作る年にはまだないため)。
+1日分 × 全局 × 1天気の元データ(CSV か、1つの .xlsx)を中間スキーマJSONへ変換する。
+元データの書式は source_format.yaml(既定は 44th)、formats/<回>.yaml、データの場所の
+format.yaml で決まる。
+組み終わったシフトは、なくてもよい(これから作る年にはまだないため)。
 """
 
 from __future__ import annotations
@@ -18,11 +19,12 @@ from .assignments import normalize_assignments
 from .availability import apply_shift_absences, normalize_availability
 from .past import add_past_staff
 from .persons import normalize_persons
-from .schema import IntermediateSchema
+from .schema import AssignStatus, IntermediateSchema
 from .slots import build_slots
 from .source import (
-    Issues, SourceError, SourceFormat, find_files, find_one, load_format, name_key)
-from .tasks import build_capacity_dict, normalize_tasks
+    Issues, Sheet, SourceError, SourceFormat, find_files, find_one, load_format, name_key)
+from .tasks import build_capacity_dict, normalize_tasks, tasks_of
+from .workbook import Book
 
 # 実名を含む設定。リポジトリは公開なので、データと同じ git 管理外の場所に置く
 LOCAL_CONFIG = "normalize.local.json"
@@ -45,6 +47,38 @@ def _mark_rest_exempt(people, names: list[str], issues: Issues) -> None:
             issues.error(f"{LOCAL_CONFIG} の rest_exempt_names が名簿にない: {n}")
 
 
+Source = Path | Sheet
+
+
+def _sources(data_dir: str | Path, day: str, weather: str, fmt: SourceFormat,
+             issues: Issues) -> tuple[Source | None, Source | None, Source | None, list[Source]]:
+    """(名簿, 全タスク, 組み終わったシフト, 希望)"""
+    path = find_one(data_dir, fmt.files.workbook, "Excel", fmt, issues, required=False)
+    if issues.errors:
+        return None, None, None, []
+    wishes: list[Source] = []
+    if path:
+        book = Book(path)
+        table = lambda title: book.table(title) if title else None
+        roster = table(book.find(fmt.sheets.roster, "名簿", issues))
+        master = table(book.find(fmt.sheets.tasks, "全タスク", issues))
+        # 希望もこのシートにある年は、なければ組めない
+        title = book.find([p.replace("{weather}", weather) for p in fmt.sheets.shift.get(day, [])],
+                          f"{day}のシフト", issues, required=bool(fmt.wishes_in_shift))
+        shift = book.shift(title) if title else None
+        if fmt.wishes_in_shift:
+            return roster, master, shift, [book.wishes(title, fmt.wishes_in_shift, issues)] if title else []
+    else:
+        roster = find_one(data_dir, fmt.files.roster, "名簿", fmt, issues)
+        master = find_one(data_dir, fmt.files.tasks, "全タスク", fmt, issues)
+        shift = find_one(data_dir, fmt.files.shift.get(day, []), "シフト", fmt, issues, required=False)
+    wishes += find_files(data_dir, fmt.files.wishes, fmt.edition)
+    if not wishes:
+        issues.error("希望のファイルが1つもない。探した名前: " + "、".join(
+            p.replace("{edition}", str(fmt.edition)) for p in fmt.files.wishes))
+    return roster, master, shift, wishes
+
+
 def build_schema(data_dir: str | Path, day: str, weather: str = "晴れ",
                  fmt: SourceFormat | None = None, issues: Issues | None = None,
                  past: IntermediateSchema | None = None) -> IntermediateSchema:
@@ -61,33 +95,29 @@ def build_schema(data_dir: str | Path, day: str, weather: str = "晴れ",
         if value not in known:
             issues.error(f"{label}の指定「{value}」が、知っているもの({'・'.join(known)})でない")
 
-    roster = find_one(data_dir, fmt.files.roster, "名簿", fmt, issues)
-    master = find_one(data_dir, fmt.files.tasks, "全タスク", fmt, issues)
-    shift_csv = find_one(data_dir, fmt.files.shift.get(day, []), "シフト", fmt, issues,
-                         required=False)
-    wishes = find_files(data_dir, fmt.files.wishes, fmt.edition)
-    if not wishes:
-        issues.error("希望のファイルが1つもない。探した名前: " + "、".join(
-            p.replace("{edition}", str(fmt.edition)) for p in fmt.files.wishes))
+    roster, master, shift, wishes = _sources(data_dir, day, weather, fmt, issues)
 
     people = normalize_persons(roster, fmt, issues) if roster else []
     _mark_rest_exempt(people, config.get("rest_exempt_names", []), issues)
     tasks_all = normalize_tasks(master, people, fmt, issues) if master else []
     # スコープ: 当日 × 指定天気のタスクに絞る
-    tasks = [t for t in tasks_all if t.day in (day, None) and weather in t.weather]
+    tasks = tasks_of(tasks_all, day, weather, issues)
     if tasks_all and not tasks:
         issues.error(f"「{day}」「{weather}」のタスクが1つもない")
     for name, n in Counter(t.name for t in tasks).items():
-        if n > 1 and not shift_csv:  # シフトがあるときは normalize_assignments が止める
+        if n > 1:
             issues.note("同じ日に同じ名前のタスクがある。別々のタスクとして扱う", name)
     availability = normalize_availability(
         wishes, people, day, fmt, issues,
-        backfill_names=config.get("availability_backfill_names"), backfill_shift_csv=shift_csv)
+        backfill_names=config.get("availability_backfill_names"), backfill_shift_csv=shift)
     assignments, absences = [], 0
-    if shift_csv:
-        assignments = normalize_assignments(shift_csv, day, people, tasks, tasks_all, fmt, issues)
-        absences = apply_shift_absences(availability, assignments)
-    else:
+    if shift:
+        assignments = normalize_assignments(shift, day, people, tasks, tasks_all, fmt, issues)
+        absences = apply_shift_absences(availability, assignments, fmt.words.absent_on_day)
+        if n := len({a.person_id for a in assignments if a.raw in fmt.words.absent_on_day}):
+            issues.note("シフトに当日の欠席(体調不良など)が書かれている人。組むときは出勤できるとみなす", f"{n}人")
+    if not any(a.status == AssignStatus.assigned for a in assignments):
+        assignments = []
         issues.note("組み終わったシフトがない。過去のシフトとの比較はできない")
 
     known = {a.person_id for a in availability}

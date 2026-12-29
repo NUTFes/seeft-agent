@@ -180,7 +180,7 @@ def _meals(schema: IntermediateSchema) -> list[Finding]:
 
 def _missing(schema: IntermediateSchema, cap: Capacity) -> list[Finding]:
     out = _meals(schema)
-    bureaus = {p.bureau for p in schema.people}
+    bureaus = schema.bureaus
     answers = last_answers(schema)
     for t in cap.tasks.values():
         # 「今のままでよい」と確認済みか、やらないことになった業務は、もう聞かない。

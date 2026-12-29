@@ -85,7 +85,7 @@ def test_full_task_is_refilled_after_giving_someone_away():
     assert not hard(s, r.shift) and (cell(r.shift, "B", 0), cell(r.shift, "X", 0)) == ("T", "U")
 
 
-@pytest.mark.parametrize("seed", range(60))
+@pytest.mark.parametrize("seed", range(90))
 def test_nothing_better_exists(seed):
     """1コマ・4人・3業務で、許される置き方を全部試しても、これより違反を減らせない。"""
     rng = random.Random(seed)
@@ -95,6 +95,9 @@ def test_nothing_better_exists(seed):
         tasks.append(dict(task_id=t, level=rng.randint(1, 3), min_staff=low, opt_staff=low,
                           max_staff=low + rng.randint(0, 1), owner_bureau=rng.choice(["総務局", "総務局", "企画局"])))
     s = one_slot(*tasks, away={(rng.choice("ABCX"), 0)} if rng.random() < .3 else ())
+    if seed >= 60:  # 兼任の人がいる場合
+        for p in s.people[1:3] if seed % 2 else s.people[3:]:
+            p.bureau = "企画局, 総務局"
     where = [None, "T", "U", "V"]
     before = [a for p in "ABCX" if (t := rng.choice(where)) for a in put(p, t, 0)]
     edited, pins = hand(before, *((p, 0, rng.choice(where)) for p in rng.sample("ABCX", rng.randint(1, 2))))
@@ -102,7 +105,7 @@ def test_nothing_better_exists(seed):
     level = {t.task_id: (t.level, t.owner_bureau) for t in s.tasks}
     bureau = {p.person_id: p.bureau for p in s.people}
     absent = {v.person_id for v in s.availability if not v.available and v.slot_id == SLOTS[0]}
-    fits = lambda p, t: t is None or level[t][0] != 3 or level[t][1] == bureau[p]
+    fits = lambda p, t: t is None or level[t][0] != 3 or level[t][1] in bureau[p].split(", ")
     options = [[now] if (p, SLOTS[0]) in pins or p in absent or not fits(p, now) else [t for t in where if fits(p, t)]
                for p in "ABCX" for now in [cell(edited, p, 0)]]
     pinned_tasks = {cell(edited, p, 0) for p, _ in pins} - {None}

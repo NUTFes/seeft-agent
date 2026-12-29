@@ -2,7 +2,7 @@
 
 DESIGN.md「ASSIGNMENT(シフトセル)の状態語彙」準拠。
 - マスタに存在するタスク名 → assigned
-- おやすみ/いない/不可/参加不可 → unavailable
+- おやすみ/いない/不可/参加不可、当日の欠席(absent_on_day) → unavailable
 - 院講待機 → standby
 - バイト/インターン/他サークル/合唱/国名・サークル名 等の外部予定 → unavailable
 - 空セル → unassigned
@@ -10,6 +10,7 @@ DESIGN.md「ASSIGNMENT(シフトセル)の状態語彙」準拠。
 
 タスク名照合は TASK.name の完全一致。一致しないものを状態語彙で振り分ける。
 同じ名前のタスクが複数の日程にあるため、対象(day × weather)のタスクを優先して引く。
+対象の中にも同じ名前があれば、その時刻にやっているものにする。
 """
 
 from __future__ import annotations
@@ -17,61 +18,66 @@ from __future__ import annotations
 import difflib
 from pathlib import Path
 
-from .schema import AssignStatus, Assignment
+from .schema import AssignStatus, Assignment, Task
 from .source import Issues, SourceFormat, Words, clean, match_names, read_table, time_columns
 
 
-def _classify(cell: str, task_name_to_id: dict[str, str], words: Words):
-    """セル値 → (status, task_id)。マスタにも状態語彙にもないセルは status が None。
+def _classify(cell: str, words: Words) -> AssignStatus | None:
+    """状態の語なら status。タスク名か、知らない語なら None。
 
     状態語彙はタスクマスタ一致より優先するが、「休憩所設営」等のタスク名を
     break に誤分類しないため、完全一致でだけ判定する。
     """
     s = cell.strip()
     if not s:
-        return AssignStatus.unassigned, None
+        return AssignStatus.unassigned
     if s in words.break_:
-        return AssignStatus.break_, None
+        return AssignStatus.break_
     if s in words.standby:
-        return AssignStatus.standby, None
-    if s in words.absent:
-        return AssignStatus.unavailable, None
-    if s in task_name_to_id:
-        return AssignStatus.assigned, task_name_to_id[s]
-    return None, None
+        return AssignStatus.standby
+    if s in words.absent or s in words.absent_on_day:
+        return AssignStatus.unavailable
+    return None
 
 
-def build_task_name_index(scope_tasks, all_tasks) -> dict[str, str]:
-    """タスク名 → task_id の対応表。対象(day × weather)のタスクを優先する。
+def build_task_name_index(scope_tasks: list[Task], all_tasks: list[Task]) -> dict[str, list[Task]]:
+    """タスク名 → タスク。対象(day × weather)のタスクを優先する。
 
     対象外のタスクも引けるようにするのは、前日の作業が当日の早朝に食い込む等で、
     シフト本体に対象外のタスク名が現れるため。これを外すと不在(unavailable)に化ける。
+    対象に同じ名前が2つ以上あれば、全部を返す。どれかは時刻で決める(pick_task)。
     """
-    index: dict[str, str] = {}
+    index: dict[str, list[Task]] = {}
     for t in scope_tasks:
-        if t.name in index:
-            raise ValueError(
-                f"対象タスクの名前が重複: {t.name} ({index[t.name]}, {t.task_id})")
-        index[t.name] = t.task_id
+        index.setdefault(t.name, []).append(t)
     for t in all_tasks:
-        index.setdefault(t.name, t.task_id)
+        index.setdefault(t.name, [t])
     return index
+
+
+def pick_task(same: list[Task], time: str) -> tuple[Task, bool]:
+    """(同じ名前のタスクのうち、その時刻のもの, 1つに決められたか)
+
+    決められなければ、人数が書いてあるもの、時間の短いものを優先する。
+    """
+    active = [t for t in same if t.start_time and t.end_time and t.start_time <= time < t.end_time]
+    minutes = lambda v: int(v[:2]) * 60 + int(v[3:])
+    best = min(active or same, key=lambda t: (
+        t.min_staff is None, minutes(t.end_time) - minutes(t.start_time) if t.start_time and t.end_time else 0,
+        t.task_id))
+    return best, len(active) == 1 or len(same) == 1
 
 
 def normalize_assignments(shift_csv: Path, day: str, people, scope_tasks, all_tasks,
                           fmt: SourceFormat, issues: Issues) -> list[Assignment]:
-    try:
-        task_name_to_id = build_task_name_index(scope_tasks, all_tasks)
-    except ValueError as e:
-        issues.error(str(e))
-        return []
+    by_name = build_task_name_index(scope_tasks, all_tasks)
     df = read_table(shift_csv, "grid", fmt, issues)
     if df is None:
         return []
     cols = time_columns(df)
     # 括弧の全角・半角など、表記の揺れだけが違うセルを引くため。名前が衝突するときは引かない
     task_keys: dict[str, str | None] = {}
-    for n in task_name_to_id:
+    for n in by_name:
         task_keys[clean(n)] = None if clean(n) in task_keys else n
 
     out: list[Assignment] = []
@@ -80,11 +86,18 @@ def normalize_assignments(shift_csv: Path, day: str, people, scope_tasks, all_ta
             continue
         for c, idx in cols.items():
             cell = str(row[c] or "").strip()
-            status, task_id = _classify(cell, task_name_to_id, fmt.words)
-            if status is None and (same := task_keys.get(clean(cell))):
-                status, task_id = AssignStatus.assigned, task_name_to_id[same]
-                issues.note("シフトのセルとタスク名で、全角・半角か空白だけが違う。同じタスクとみなす",
-                            f"{cell} → {same}")
+            status, task_id = _classify(cell, fmt.words), None
+            name = cell if cell in by_name else task_keys.get(clean(cell))
+            if status is None and name:
+                status = AssignStatus.assigned
+                task, sure = pick_task(by_name[name], c)
+                task_id = task.task_id
+                if name != cell:
+                    issues.note("シフトのセルとタスク名で、全角・半角か空白だけが違う。同じタスクとみなす",
+                                f"{cell} → {name}")
+                if not sure:
+                    issues.note("同じ名前の業務が2つ以上あり、シフトのセルがどれか時刻で決められない。"
+                                "人数が書いてあるもの、時間の短いものとみなす", name)
             if status is None:
                 # 外部予定(バイト・サークル名など)とみなす。タスク名の書き間違いもここに来る
                 status = AssignStatus.unavailable

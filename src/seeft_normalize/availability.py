@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from collections.abc import Iterable
 from pathlib import Path
 
 import pandas as pd
@@ -64,7 +65,8 @@ def normalize_availability(
 
     of_day = []
     for f in wish_files:
-        d = _day_of_file(f, fmt.days)
+        # シフト表のメモから作った希望は、その日のシートのもの
+        d = day if getattr(f, "marked", False) else _day_of_file(f, fmt.days)
         if d is None:
             issues.error(f"{f.name}: 何日目の希望か、ファイル名から分からない"
                          f"(知っている日: {'・'.join(fmt.days)})")
@@ -100,7 +102,7 @@ def normalize_availability(
                 else:
                     filled += 1
                     slots[idx] = (False, cell)
-                    if clean(cell) in _AFFIRMATIVE and cell not in fmt.words.absent:
+                    if not getattr(f, "marked", False) and clean(cell) in _AFFIRMATIVE and cell not in fmt.words.absent:
                         issues.error(
                             f"{f.name}: 希望に「{cell}」がある。空欄以外は出勤できないと読むので、"
                             "逆の意味になるおそれがある。出勤できる印なら format.yaml の words.present、"
@@ -132,17 +134,22 @@ def normalize_availability(
     return out
 
 
-def apply_shift_absences(availability: list[Availability], assignments) -> int:
+def apply_shift_absences(availability: list[Availability], assignments,
+                         on_day: Iterable[str] = ()) -> int:
     """シフト本体にしか書かれていない不在を availability に反映し、変えたコマ数を返す。
 
     希望は空欄(出勤可)のまま、シフト本体に「海外逃亡中」「サッカーしにいく」等と
     書かれている人がいる。組み方ではなく条件なので、方式への入力にも必要になる。
     1日を通して仕事・休憩・待機がなく不在だけの人は、空欄のコマも含めて不参加とみなす。
-    44th検証データ限定。実運用では希望データに揃っている前提とする。
+    on_day(体調不良など)は当日の欠席で、組む時点では分からないので反映しない。
+    44th・45thの検証データ限定。実運用では希望データに揃っている前提とする。
     """
+    on_day = set(map(clean, on_day))
     absent: dict[tuple[str, str], str | None] = {}
     statuses: dict[str, set[str]] = {}
     for a in assignments:
+        if a.status == AssignStatus.unavailable and clean(a.raw) in on_day:
+            continue
         statuses.setdefault(a.person_id, set()).add(a.status.value)
         if a.status == AssignStatus.unavailable:
             absent[a.person_id, a.slot_id] = a.raw

@@ -2,7 +2,7 @@
 
 import pytest
 
-from seeft_normalize.assignments import build_task_name_index
+from seeft_normalize.assignments import build_task_name_index, pick_task
 from seeft_normalize.availability import apply_shift_absences, normalize_availability
 from seeft_normalize.persons import _parse_affiliations, _parse_roles, role_pattern
 from seeft_normalize.schema import Assignment, Availability, Person, Task
@@ -61,13 +61,22 @@ def test_scope_task_wins_over_later_day_with_same_name():
     prep = Task(task_id="T000", name="カメラ設置", day="準備日")
     day2 = Task(task_id="T002", name="駐車場管理", day="2日目")
     index = build_task_name_index([day1], [prep, day1, day2])
-    assert index == {"駐車場管理": "T001", "カメラ設置": "T000"}
+    assert index == {"駐車場管理": [day1], "カメラ設置": [prep]}
 
 
-def test_duplicate_name_in_scope_is_rejected():
-    tasks = [Task(task_id=i, name="同名", day="1日目") for i in ("T001", "T002")]
-    with pytest.raises(ValueError, match="重複"):
-        build_task_name_index(tasks, tasks)
+@pytest.mark.parametrize("time, task, sure", [
+    ("08:00", "朝", True),       # その時刻にやっているもの
+    ("10:00", "短い", False),    # 2つとも当てはまるので、短いほう
+    ("09:30", "長い", True),     # 人数の書いていない「未定」より優先するが、時刻では決められない
+    ("20:00", "朝", False)])     # どれも当てはまらないので、いちばん短いもの
+def test_same_name_is_told_apart_by_time(time, task, sure):
+    make = lambda i, a, b, n=2: Task(task_id=i, name="院講管理", day="2日目", start_time=a, end_time=b, min_staff=n)
+    tasks = [make("朝", "08:00", "09:00"), make("長い", "09:00", "18:00"), make("短い", "10:00", "16:00")]
+    if task == "長い":
+        tasks.append(make("未定", "09:00", "10:00", None))
+        sure = False
+    picked, certain = pick_task(build_task_name_index(tasks, tasks)["院講管理"], time)
+    assert (picked.task_id, certain) == (task, sure)
 
 
 def test_backfill_pads_hour_before_lookup(tmp_path):

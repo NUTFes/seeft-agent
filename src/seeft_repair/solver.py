@@ -38,7 +38,7 @@ from seeft_eval.hard_checks import build_hard_constraints
 from seeft_eval.soft_scores import rest_pattern
 from seeft_export.review import Problem, find_problems, worse_problems
 from seeft_method_b.declarations import staffed_tasks
-from seeft_normalize.schema import Assignment, AssignStatus, IntermediateSchema
+from seeft_normalize.schema import Assignment, AssignStatus, IntermediateSchema, belongs
 
 Cell = tuple[str, str]  # (person_id, slot_id)
 Plan = dict[Cell, str]  # セル → 業務か IDLE
@@ -251,7 +251,7 @@ class _Block:
 
     def _may_join(self, t: str, bureau: str) -> bool:
         level, owner = self.level.get(t, (1, ""))
-        return level != 3 or bureau == owner
+        return level != 3 or belongs(bureau, owner)
 
     def _costs_a_meal(self, pid: str) -> set[str]:
         """仕事を足すと、いまは要らない食事が要るようになるコマ。要るのは、時間帯の前後まで働く人(H8)。"""
@@ -330,7 +330,7 @@ class _Block:
         """業務 t のコマ sid の人数を制約する。others と owners は、動かせる人のうち担当局以外と担当局の人数。"""
         level, owner = self.level.get(t, (1, ""))
         fixed = self.fixed[sid][t]
-        inside = sum(self.bureau[p] == owner for p in fixed)
+        inside = sum(belongs(self.bureau[p], owner) for p in fixed)
         n = len(fixed) + others + owners
         before = self.old.members.get((t, sid), ())
         now, was = len(self.ctx.members.get((t, sid), ())), len(before)
@@ -355,7 +355,7 @@ class _Block:
                 over = cp.new_bool_var("")
                 cp.add(n <= allowed + (most - allowed) * over)
                 goals.violations.append(over)
-        led = lambda members: not members or any(self.bureau[p] == owner for p in members)
+        led = lambda members: not members or any(belongs(self.bureau[p], owner) for p in members)
         led_now = led(self.ctx.members.get((t, sid), ()))
         if level == 2 and (led_now or led(before)):
             present, alone = cp.new_bool_var(""), cp.new_bool_var("")
@@ -432,7 +432,8 @@ class _Block:
             for t in sorted(self.open[sid]):
                 row = {b: cp.new_int_var(0, n, "") for b, n in sorted(size.items()) if self._may_join(t, b)}
                 owner = self.level.get(t, (1, ""))[1]
-                self._rules(cp, part, t, sid, sum(v for b, v in row.items() if b != owner), row.get(owner, 0))
+                self._rules(cp, part, t, sid, sum(v for b, v in row.items() if not belongs(b, owner)),
+                            sum(v for b, v in row.items() if belongs(b, owner)))
                 for b, v in row.items():
                     count[t, b] = v
                     cp.add_hint(v, now[t, b])
@@ -502,8 +503,8 @@ class _Block:
                         goals.costs.append(NEW_STINT * begins)
             for t in sorted(self.open[sid]):
                 owner = self.level.get(t, (1, ""))[1]
-                self._rules(cp, part, t, sid, sum(v for p, v in joined[t] if self.bureau[p] != owner),
-                            sum(v for p, v in joined[t] if self.bureau[p] == owner))
+                self._rules(cp, part, t, sid, sum(v for p, v in joined[t] if not belongs(self.bureau[p], owner)),
+                            sum(v for p, v in joined[t] if belongs(self.bureau[p], owner)))
             cp.add(sum(part.violations) <= limits[sid][0])
             cp.add(sum(part.missing) <= limits[sid][1])
         solver, _ = self._minimize(cp, goals)

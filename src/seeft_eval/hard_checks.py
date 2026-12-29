@@ -19,7 +19,7 @@ from itertools import groupby
 from pydantic import BaseModel
 
 from seeft_normalize.schema import (
-    AssignStatus, Assignment, Constraint, Hardness, IntermediateSchema)
+    AssignStatus, Assignment, Constraint, Hardness, IntermediateSchema, belongs)
 
 from .context import EvalContext
 from .violation import Violation
@@ -90,7 +90,7 @@ def _check_level_fit(c: Constraint, ctx: EvalContext) -> list[Violation]:
     out = []
     for sid in ctx.slots:
         members = sorted(ctx.members.get((task.task_id, sid), ()))
-        others = [pid for pid in members if ctx.people[pid].bureau != owner]
+        others = [pid for pid in members if not belongs(ctx.people[pid].bureau, owner)]
         if c.params["level"] == 3:
             out += [_violation(
                 c, f"{ctx.where(task, sid)} は{owner}だけが担当できるが、"

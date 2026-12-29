@@ -246,6 +246,19 @@ def test_rearranging_improves_without_breaking_rules(seed):
     assert t["break"] > s["break"] and t["warp"] > s["warp"] and t["fatigue"] > s["fatigue"]
 
 
+def test_rearranging_with_people_in_two_bureaus():
+    """兼任の人は、どちらの局の業務でも担当局の人に数える。動かしても、数え方はずれず、条件も破らない。"""
+    schema = generate(0)
+    names = sorted(schema.bureaus)
+    for i, p in enumerate(schema.people):
+        if i % 4 == 0:
+            p.bureau = f"{p.bureau}, {names[i % len(names)]}"
+    assert any("," in p.bureau for p in schema.people) and sorted(schema.bureaus) == names
+    s = search_of(schema, steps=60_000)
+    assert_matches_a_recount(s)
+    assert evaluate(schema, s.assignments()).hard.total == 0
+
+
 def test_undeclared_type_is_ignored():
     """宣言しなければ考慮しない。休憩を宣言しなければ、休憩は置かれない。"""
     schema = generate(0)

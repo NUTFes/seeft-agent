@@ -13,9 +13,9 @@ from seeft_normalize.source import Issues, SourceError, load_format
 
 TIMES = [f"{h}:{m:02d}" for h in range(6, 22) for m in (0, 15, 30, 45)]
 FORMAT = {
-    "edition": 45,
-    "files": {"roster": "45th_委員一覧.csv", "tasks": "45th_業務一覧.csv",
-              "wishes": "45th_出勤希望_*.csv", "shift": {"1日目": "45th_完成_1日目.csv"}},
+    "edition": 46,
+    "files": {"roster": "46th_委員一覧.csv", "tasks": "46th_業務一覧.csv",
+              "wishes": "46th_出勤希望_*.csv", "shift": {"1日目": "46th_完成_1日目.csv"}},
     "cross_bureaus": ["三役"],
     "columns": {
         "roster": {"name": "氏名", "bureau": "所属", "remark": "役職"},
@@ -25,7 +25,7 @@ FORMAT = {
     "words": {"break": "昼休み", "present": ["○", "就寝"]},
 }
 ROSTER = [["氏名", "所属", "役職", "学年", "検便"],
-          ["架空　一郎", "広報局", "45th局長", "B3", "TRUE"],
+          ["架空　一郎", "広報局", "46th局長", "B3", "TRUE"],
           ["架空 二郎", "広報局", "44th局長", "M1", "FALSE"],
           ["架空 三郎", "会計局", "", "B1", ""]]
 TASKS = [["業務名", "実施日", "天気", "開始時間", "終了時間", "担当局", "レベル", "必要人数", "適性人数", "最大人数"],
@@ -52,9 +52,9 @@ def save(path, rows, notes=1, encoding="utf-8"):
 
 @pytest.fixture
 def data(tmp_path):
-    save(tmp_path / "45th_委員一覧.csv", ROSTER, notes=3, encoding="cp932")
-    save(tmp_path / "45th_業務一覧.csv", TASKS, notes=0, encoding="utf-8-sig")
-    save(tmp_path / "45th_出勤希望_1日目.csv", WISHES)
+    save(tmp_path / "46th_委員一覧.csv", ROSTER, notes=3, encoding="cp932")
+    save(tmp_path / "46th_業務一覧.csv", TASKS, notes=0, encoding="utf-8-sig")
+    save(tmp_path / "46th_出勤希望_1日目.csv", WISHES)
     set_format(tmp_path, FORMAT)
     return tmp_path
 
@@ -81,7 +81,7 @@ def replaced(rows, old, new):
 
 def test_reads_another_year_without_a_finished_shift(data):
     s = build_schema(data, "1日目")
-    assert s.meta["source"] == "45th" and s.assignments == []
+    assert s.meta["source"] == "46th" and s.assignments == []
     assert [(p.name, p.bureau, p.is_current_lead, p.is_alumni_lead, p.is_grad)
             for p in s.people] == [("架空 一郎", "広報局", True, False, False),
                                    ("架空 二郎", "広報局", False, True, True),
@@ -106,7 +106,7 @@ def test_later_steps_run_without_a_finished_shift(data):
 def test_finished_shift_is_read_when_it_exists(data):
     rows = wishes(架空一郎={"9:00": "受付（本部）", "9:15": "受付(本郡)", "12:00": "昼休み"},
                   架空二郎={"9:00": "ダンス部"})
-    save(data / "45th_完成_1日目.csv", rows)
+    save(data / "46th_完成_1日目.csv", rows)
     cells = {(a.person_id, a.slot_id): (a.status.value, a.task_id)
              for a in build_schema(data, "1日目").assignments}
     assert cells["P001", "1日目_12"] == ("assigned", "T001")
@@ -129,15 +129,15 @@ def test_all_problems_are_listed_at_once(data):
 
 
 @pytest.mark.parametrize("file, rows, message", [
-    ("45th_委員一覧.csv", ROSTER + [ROSTER[1]], "同じ名前が2行"),
-    ("45th_委員一覧.csv", replaced(ROSTER, "会計局", ""), "局が空欄"),
-    ("45th_業務一覧.csv", replaced(TASKS, "2日目", "9/14"), "知っている日"),
-    ("45th_業務一覧.csv", replaced(TASKS, "レベル", "必要人数"), "同じ項目の列"),
-    ("45th_出勤希望_1日目.csv", replaced(WISHES, "授業", "OK"), "逆の意味になる"),
-    ("45th_出勤希望_1日目.csv", [r[:9] + r[10:] for r in WISHES], "15分刻みで続いていない"),
-    ("45th_出勤希望_1日目.csv", [r[:1] for r in WISHES], "時刻の列"),
-    ("45th_出勤希望_1日目.csv", wishes(別人甲={}, 別人乙={}), "1人も名簿と一致しない"),
-    ("45th_出勤希望_初日.csv", WISHES, "何日目の希望か"),
+    ("46th_委員一覧.csv", ROSTER + [ROSTER[1]], "同じ名前が2行"),
+    ("46th_委員一覧.csv", replaced(ROSTER, "会計局", ""), "局が空欄"),
+    ("46th_業務一覧.csv", replaced(TASKS, "2日目", "9/14"), "知っている日"),
+    ("46th_業務一覧.csv", replaced(TASKS, "レベル", "必要人数"), "同じ項目の列"),
+    ("46th_出勤希望_1日目.csv", replaced(WISHES, "授業", "OK"), "逆の意味になる"),
+    ("46th_出勤希望_1日目.csv", [r[:9] + r[10:] for r in WISHES], "15分刻みで続いていない"),
+    ("46th_出勤希望_1日目.csv", [r[:1] for r in WISHES], "時刻の列"),
+    ("46th_出勤希望_1日目.csv", wishes(別人甲={}, 別人乙={}), "1人も名簿と一致しない"),
+    ("46th_出勤希望_初日.csv", WISHES, "何日目の希望か"),
 ])
 def test_unsafe_input_stops(data, file, rows, message):
     save(data / file, rows)
@@ -145,9 +145,9 @@ def test_unsafe_input_stops(data, file, rows, message):
 
 
 @pytest.mark.parametrize("name, message", [
-    ("45th_委員一覧.csv", "名簿のファイルがない"),
-    ("45th_業務一覧.csv", "全タスクのファイルがない"),
-    ("45th_出勤希望_1日目.csv", "希望のファイルが1つもない"),
+    ("46th_委員一覧.csv", "名簿のファイルがない"),
+    ("46th_業務一覧.csv", "全タスクのファイルがない"),
+    ("46th_出勤希望_1日目.csv", "希望のファイルが1つもない"),
 ])
 def test_missing_file_stops(data, name, message):
     (data / name).unlink()
@@ -155,17 +155,17 @@ def test_missing_file_stops(data, name, message):
 
 
 @pytest.mark.parametrize("file, rows, message", [
-    ("45th_委員一覧.csv", replaced(ROSTER, "TRUE", "提出済"), "「検便」に読めない値。空欄として扱う(1件): 提出済"),
-    ("45th_委員一覧.csv", replaced(ROSTER, "検便", "NG日"), "NG日"),
-    ("45th_業務一覧.csv", replaced(TASKS, "1人", "数人"), "「必要人数」に読めない値"),
-    ("45th_業務一覧.csv", replaced(TASKS, "9:00", "朝9時"), "「開始時間」に読めない値"),
-    ("45th_業務一覧.csv", replaced(TASKS, "会計局", "会計"), "管轄が名簿の局にない"),
-    ("45th_出勤希望_1日目.csv", wishes(架空一郎={}, 架空二郎={}, 別人={}), "名簿にない名前"),
-    ("45th_出勤希望_1日目.csv", wishes(架空一郎={}, 架空二郎={}), "会計局 1人中1人"),
-    ("45th_出勤希望_1日目.csv", [r[:1] + r[9:] for r in WISHES], "06:00〜07:45のうち8コマ"),
-    ("45th_出勤希望_1日目.csv", wishes(架空一郎=dict.fromkeys(TIMES, "×"), 架空二郎=dict.fromkeys(TIMES, "×"),
+    ("46th_委員一覧.csv", replaced(ROSTER, "TRUE", "提出済"), "「検便」に読めない値。空欄として扱う(1件): 提出済"),
+    ("46th_委員一覧.csv", replaced(ROSTER, "検便", "NG日"), "NG日"),
+    ("46th_業務一覧.csv", replaced(TASKS, "1人", "数人"), "「必要人数」に読めない値"),
+    ("46th_業務一覧.csv", replaced(TASKS, "9:00", "朝9時"), "「開始時間」に読めない値"),
+    ("46th_業務一覧.csv", replaced(TASKS, "会計局", "会計"), "管轄が名簿の局にない"),
+    ("46th_出勤希望_1日目.csv", wishes(架空一郎={}, 架空二郎={}, 別人={}), "名簿にない名前"),
+    ("46th_出勤希望_1日目.csv", wishes(架空一郎={}, 架空二郎={}), "会計局 1人中1人"),
+    ("46th_出勤希望_1日目.csv", [r[:1] + r[9:] for r in WISHES], "06:00〜07:45のうち8コマ"),
+    ("46th_出勤希望_1日目.csv", wishes(架空一郎=dict.fromkeys(TIMES, "×"), 架空二郎=dict.fromkeys(TIMES, "×"),
                                 架空三郎={}), "希望の半分以上"),
-    ("45th_出勤希望_1日目.csv", WISHES + wishes(架空二郎={"9:00": "授業"})[1:], "内容が違う人"),
+    ("46th_出勤希望_1日目.csv", WISHES + wishes(架空二郎={"9:00": "授業"})[1:], "内容が違う人"),
 ])
 def test_doubtful_input_is_reported(data, file, rows, message):
     save(data / file, rows)

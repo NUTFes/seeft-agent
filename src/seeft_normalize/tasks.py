@@ -4,7 +4,7 @@ DESIGN.md「正規化ルール / TASK」「人数列(min/opt/max)の数値化」
 - 開始/終了時間: HH:MM ゼロ埋め(6:00→06:00)。空は None
 - レベル: レベルN→int(N)。空は None
 - 天気: 絵文字除去→[晴れ,雨] 配列(順序揺れ吸収)
-- 日付: そのまま enum 値文字列
+- 日付: そのまま enum 値文字列。2つ以上あれば日ごとのタスクに分ける(task_id は同じ)
 - 管轄局: 執行部/実行委員 は is_cross_bureau=True
 - 人数: Maximum/気合い/全員 を「局→動員可能人数」辞書で解決
 """
@@ -16,9 +16,10 @@ from pathlib import Path
 
 import pandas as pd
 
-from .schema import Task
+from .schema import Task, split_bureaus
 from .source import Issues, SourceFormat, StaffWords, clean, pad_time, read_table
 
+DAY_START = "06:00"  # シフト表の始まり
 _LEVEL_RE = re.compile(r"(?:レベル|^Lv\.?|^)\s*(\d+)", re.IGNORECASE)
 
 
@@ -29,8 +30,9 @@ def build_capacity_dict(people) -> dict[str, int]:
     """
     cap: dict[str, int] = {}
     for p in people:
-        cap[p.bureau] = cap.get(p.bureau, 0) + 1
-    cap["_ALL_"] = sum(cap.values())  # 実行委員全体
+        for b in split_bureaus(p.bureau):  # 兼任の人は、どの局にも数える
+            cap[b] = cap.get(b, 0) + 1
+    cap["_ALL_"] = len(people)  # 実行委員全体
     return cap
 
 
@@ -105,11 +107,12 @@ def normalize_tasks(tasks_csv: Path, people, fmt: SourceFormat, issues: Issues) 
             return value
 
         text = lambda key: str(row[key]).strip() if clean(row.get(key)) else None
-        day = days.get(clean(row["day"]))
-        if clean(row["day"]) and day is None:
+        # 「1日目, 2日目」のように2つ以上の日があれば、日ごとに分ける
+        written = [d for x in re.split(r"[、,，]", clean(row["day"])) if (d := x.strip())]
+        if unknown := [d for d in written if d not in days]:
             # 日が分からないタスクは、どの日を作っても抜け落ちてしまう
             issues.error(f"全タスクの「{label['day']}」が、知っている日({'・'.join(fmt.days)})でない: "
-                         f"{clean(row['day'])}({name})")
+                         f"{'、'.join(unknown)}({name})")
         owner = text("owner")
         if people and owner and owner not in owners:
             issues.note("全タスクの管轄が名簿の局にない。担当できる人がいない扱いになる",
@@ -143,6 +146,11 @@ def normalize_tasks(tasks_csv: Path, people, fmt: SourceFormat, issues: Issues) 
                          "to": [new_min, opt, new_max]}
                 min_v, max_v = new_min, new_max
 
+        start, end = read("start", pad_time), read("end", pad_time)
+        if start and end and end < start and end < DAY_START:
+            issues.note("翌日まで続く業務。24:00 までとみなす", f"{name} {start}〜{end}")
+            end = "24:00"
+
         task = Task(
             task_id=f"T{i + 1:03d}",
             name=name,
@@ -152,9 +160,8 @@ def normalize_tasks(tasks_csv: Path, people, fmt: SourceFormat, issues: Issues) 
             # 空欄は全天候。並び順は元データではなく設定の順に揃える
             weather=read("weather", lambda v: [w for w in fmt.weathers if w in clean(v)] or None)
             or list(fmt.weathers),
-            day=day,
-            start_time=read("start", pad_time),
-            end_time=read("end", pad_time),
+            start_time=start,
+            end_time=end,
             min_staff=min_v,
             opt_staff=opt,
             max_staff=max_v,
@@ -165,5 +172,25 @@ def normalize_tasks(tasks_csv: Path, people, fmt: SourceFormat, issues: Issues) 
             remark_raw=text("remark"),
             color=read("color", _color),
         )
-        tasks.append(task)
+        tasks += [task.model_copy(update={"day": days.get(d)}) for d in dict.fromkeys(written) or [None]]
     return tasks
+
+
+def tasks_of(tasks: list[Task], day: str, weather: str, issues: Issues) -> list[Task]:
+    """その日・その天気のタスク。日付が空欄のものは、どの日にもあるとみなす。
+
+    同じ業務が2行に登録されていると、必要な人数が2倍になってしまうので、1つにまとめる。
+    """
+    scope = [t for t in tasks if t.day in (day, None) and weather in t.weather]
+    dated = {clean(t.name) for t in scope if t.day}
+    out: dict[str, Task] = {}
+    for t in scope:
+        if not t.day and clean(t.name) in dated:
+            issues.note("日付が空欄の業務。同じ名前でこの日の業務があるので使わない", t.name)
+            continue
+        same = t.model_dump_json(exclude={"task_id", "day", "weather", "color"})
+        if same in out:
+            issues.note("同じ内容の業務が2行ある。1つにまとめる", t.name)
+            continue
+        out[same] = t
+    return list(out.values())

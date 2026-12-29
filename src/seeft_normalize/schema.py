@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 from enum import Enum
+from functools import lru_cache
 from typing import Optional
 
 from pydantic import BaseModel, Field
@@ -48,12 +49,25 @@ class Hardness(str, Enum):
     soft = "soft"
 
 
+# ---- 局 -----------------------------------------------------------------------
+
+@lru_cache(maxsize=None)
+def split_bureaus(bureau: str) -> tuple[str, ...]:
+    """「渉外局, 情報局」のような兼任を分ける。"""
+    return tuple(dict.fromkeys(b for x in re.split(r"[・、,，]", bureau) if (b := x.strip())))
+
+
+def belongs(bureau: str, owner: str | None) -> bool:
+    """局の欄が bureau の人は、owner が管轄する業務の担当局の人か。兼任なら、どの局についても担当とみなす。"""
+    return owner in split_bureaus(bureau)
+
+
 # ---- エンティティ -----------------------------------------------------------
 
 class Person(BaseModel):
     person_id: str
     name: str
-    bureau: str
+    bureau: str  # 兼任は「渉外局, 情報局」。担当局の人かどうかは、文字を比べずに belongs で見る
     affiliations: list[str] = Field(default_factory=list)
     dept_raw: Optional[str] = None  # 名簿の「部門」のまま(役職も含む)。シフト表に書き戻す
     grade: Optional[str] = None
@@ -167,6 +181,11 @@ class IntermediateSchema(BaseModel):
     assignments: list[Assignment] = Field(default_factory=list)
     constraints: list[Constraint] = Field(default_factory=list)
     meta: dict = Field(default_factory=dict)
+
+    @property
+    def bureaus(self) -> set[str]:
+        """名簿にある局。兼任の人は、それぞれの局に分ける。"""
+        return {b for p in self.people for b in split_bureaus(p.bureau)}
 
     @property
     def status_words(self) -> set[str]:
