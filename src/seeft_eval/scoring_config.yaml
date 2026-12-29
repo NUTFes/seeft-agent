@@ -1,0 +1,53 @@
+# soft スコアの重みと閾値(SCORING.md §3.2・§5)
+
+wish:                       # S1
+  max_load_ratio: 0.5       # 出勤可能コマのうち、仕事で埋まってよい割合。超えた分を減点する(暫定)
+break:                      # S3
+  block_len_slots: 4        # 1ブロック = 1時間 = 4コマ
+  min_blocks: 2
+break_fairness:             # S8
+  target_slots: 8           # 目標の休憩コマ(= 1時間 × 2回)
+  low_pct: 20               # 最小値底上げに使う下位分位点(%)
+  gini_weight: 0.6
+  floor_weight: 0.4
+warp:                       # S4(near_places の整備後に H7 へ昇格)
+  move_slots: 1             # 移動に必要なコマ数
+  unspecific_places: [会場全体]   # 場所が特定できず、移動の有無を判定しない
+  near_places: {}           # クラスタ名: [場所, ...]。未整備
+  exempt_same_bureau_event: true  # 同じ局の催し同士の掛け持ちを対象から外す
+  event_keywords:           # 催し系タスクの近似判定(タスク名の部分一致。大文字小文字は区別しない)
+    - 神輿
+    - 縁日
+    - お化け屋敷
+    - ヒーローショー
+    - ギダイジャー
+    - ワークショップ
+    - ブーケトス
+    - ゲーム大会
+    - クイズ大会
+    - スタンプラリー
+    - 羽織チャレンジ
+    - 8番教室
+    - バッティング
+    - SweetPhotato
+    - MusiNuts
+    - MusicNuts
+    - MUSIC NUTS
+fatigue:                    # S7
+  max_consecutive_slots: 16 # 連続4時間までは1点(暫定)。1時間以上の休みを取るまで続いているとみなす
+  over_limit_score: 0.5     # 上限を超えた時点の点。そこから長いほど下げる(暫定)
+  zero_at_slots: 32         # 8時間で0点(暫定)
+
+stint:                      # S9
+  min_slots: 4              # 1つの仕事を続ける長さの目安(1時間)。もともと短い業務は、その長さまで
+
+weights:                    # 合計100。仮の値(SCORING.md §7-5)
+  wish: 9                   # S1
+  staff_opt: 26             # S2
+  warp: 13                  # S4
+  break: 11                 # S3
+  handover: 11              # S5
+  break_fairness: 8         # S8
+  load_balance: 6           # S6
+  fatigue: 8                # S7
+  stint: 8                  # S9
