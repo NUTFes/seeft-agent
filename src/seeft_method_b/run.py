@@ -16,7 +16,7 @@ from pathlib import Path
 
 from seeft_eval.config import load_config
 from seeft_eval.context import EvalContext
-from seeft_eval.hard_checks import build_hard_constraints, run_hard_checks
+from seeft_eval.hard_checks import PEOPLE_TYPES, build_hard_constraints, run_hard_checks
 from seeft_eval.soft_scores import build_soft_constraints
 from seeft_normalize.schema import Assignment, Constraint, Hardness, IntermediateSchema
 
@@ -87,7 +87,7 @@ def main() -> None:
     Path(args.out).write_text(json.dumps(
         {"assignments": [a.model_dump(mode="json") for a in shift]}, ensure_ascii=False),
         encoding="utf-8")
-    keep = ("特定の人を決まりの時間ずっと入れるなら、" if any(c.type == "person" for c in constraints) else "")
+    keep = ("誰を入れるかの決まりを守るなら、" if any(c.type in PEOPLE_TYPES for c in constraints) else "")
     proof = (f"{keep}これ以上は減らせない" if plan.shortages == plan.shortage_bound
              else f"{plan.shortage_bound} より少なくはならない。これが最小かは不明")
     print(f"✓ wrote {args.out}")
@@ -96,13 +96,16 @@ def main() -> None:
     if more:
         print(f"    うち、食事を優先したために増えた分: {more}")
         print("    食事の間に人が足りない業務: " + "、".join(where))
-    if people := [c for c in constraints if c.type == "person"]:
+    if people := [c for c in constraints if c.type in PEOPLE_TYPES]:
         checked = run_hard_checks(schema, shift, people)
-        broken = checked.violations + checked.unmet_wishes
         names = {p.person_id: p.name for p in schema.people}
-        print(f"  特定の人の決まり: {len(people)}件中 {len(people) - len({v.constraint_id for v in broken})}件を守れた")
-        for v in broken[:10]:
-            print("    守れていない: " + re.sub(r"\w+", lambda m: names.get(m[0], m[0]), v.message))
+        by_rule = defaultdict(list)
+        for v in checked.violations + checked.unmet_wishes:
+            by_rule[v.constraint_id].append(re.sub(r"\w+", lambda m: names.get(m[0], m[0]), v.message))
+        broken = [xs[0] + (f" ほか{len(xs) - 1}件" if len(xs) > 1 else "") for xs in by_rule.values()]
+        print(f"  誰を入れるかの決まり: {len(people)}件中 {len(people) - len(broken)}件を守れた")
+        for text in broken[:10]:
+            print(f"    守れていない: {text}")
         if len(broken) > 10:
             print(f"    …ほか{len(broken) - 10}件")
     if orphans := [t for t in schema.tasks if any(c.type == "level_fit" and c.params["task_id"] == t.task_id

@@ -1,4 +1,4 @@
-"""Hard 制約(H1–H9)のチェック。SCORING.md §3.1 準拠。
+"""Hard 制約(H1–H10)のチェック。SCORING.md §3.1 準拠。
 
 違反の数え方
 - H1 在席一意性: 人 × コマ
@@ -7,6 +7,7 @@
 - H5 レベル適合: L3 は 人 × コマ、L2 は タスク × コマ
 - H8 食事:       人 × 食事。食事の時間帯の前後まで働いているのに、食事がない
 - H9 特定の人: all は 人 × 決まり、any は 決まり × コマ、none は 人 × コマ(決まりは委員が決めたもの)
+- H10 どんな人か: 人数の条件は 決まり × コマ、「だけ」「入れない」は 人 × コマ
 - H6 キーマン / H7 ワープ: 判定に使うデータが未整備のため評価しない。
   0件と区別できるように not_evaluated で返す
 """
@@ -23,8 +24,11 @@ from seeft_normalize.schema import (
     AssignStatus, Assignment, Constraint, Hardness, IntermediateSchema, belongs)
 
 from .context import EvalContext
+from .member_rules import who_text
 from .people_rules import PeopleRules, empty_slots, missing_slots
 from .violation import Violation
+
+PEOPLE_TYPES = ("person", "member")  # 委員が決めた、誰を入れるかの決まり
 
 NOT_EVALUATED = {
     "keyman": "鍵保持者・責任者のデータがない(SCORING.md §8)",
@@ -37,7 +41,7 @@ class HardCheckResult(BaseModel):
     counts: dict[str, int]         # type → 違反件数(0件の type も含む)
     not_evaluated: dict[str, str]  # type → 評価しなかった理由
     unmet_wishes: list[Violation] = []  # 「できれば」の決まりのうち、守れていないもの。違反には数えない
-    # H1–H9 では違反にならないが、多ければシフト表を疑うべき割り当て(人 × コマ)
+    # H1–H10 では違反にならないが、多ければシフト表を疑うべき割り当て(人 × コマ)
     assigned_outside_window: int   # タスクの稼働時間外
     assigned_out_of_scope: int     # 対象(day × weather)にない task_id
 
@@ -95,7 +99,7 @@ def _check_level_fit(c: Constraint, ctx: EvalContext, rules: PeopleRules) -> lis
         members = sorted(ctx.members.get((task.task_id, sid), ()))
         others = [pid for pid in members if not belongs(ctx.people[pid].bureau, owner)]
         if c.params["level"] == 3:
-            others = [pid for pid in others if (task.task_id, pid) not in rules.invited]
+            others = [pid for pid in others if (task.task_id, pid) not in rules.exempt]
             out += [_violation(
                 c, f"{ctx.where(task, sid)} は{owner}だけが担当できるが、"
                    f"{ctx.people[pid].bureau}の {pid} が入っている",
@@ -154,6 +158,27 @@ def _check_person(c: Constraint, ctx: EvalContext, rules: PeopleRules) -> list[V
     return out
 
 
+def _check_member(c: Constraint, ctx: EvalContext, rules: PeopleRules) -> list[Violation]:
+    out = []
+    task, who, bound = ctx.tasks[c.params["task_id"]], who_text(c.params["who"]), c.params["bound"]
+    for (tid, sid), bans in rules.closed.items():
+        for people, rule in bans if tid == task.task_id else ():
+            if rule is c:
+                out += [_violation(c, f"{ctx.where(task, sid)} は{who}{'だけの業務だが' if bound == 'all' else 'を入れない業務だが'}、"
+                                      f"{pid} が入っている", cells=[(pid, sid)], task_id=tid, slot_id=sid)
+                        for pid in sorted(people & ctx.members.get((tid, sid), set()))]
+    for q in rules.quotas:
+        for sid in q.slots if q.rule is c else ():
+            there = q.present(ctx, sid)
+            if q.off(len(there)):
+                want = {"min": f"{who}が{q.low}人以上", "max": f"{who}が{q.high}人まで", "exact": f"{who}がちょうど{q.low}人",
+                        "all": f"{who}だけ", "none": f"{who}は入れない"}[bound]
+                out.append(_violation(c, f"{ctx.where(task, sid)} は、{want}の決まりだが、"
+                                         f"{'それ以外の人が' if bound == 'all' else ''}{len(there)}人",
+                                      cells=[(pid, sid) for pid in sorted(there)], task_id=q.task_id, slot_id=sid))
+    return out
+
+
 CHECKERS: dict[str, Callable[[Constraint, EvalContext, PeopleRules], list[Violation]]] = {
     "uniqueness": _check_uniqueness,
     "availability": _check_availability,
@@ -162,13 +187,14 @@ CHECKERS: dict[str, Callable[[Constraint, EvalContext, PeopleRules], list[Violat
     "level_fit": _check_level_fit,
     "meal": _check_meal,
     "person": _check_person,
+    "member": _check_member,
 }
 
 
 def build_hard_constraints(schema: IntermediateSchema) -> list[Constraint]:
-    """タスクマスタから H1–H5・H8 の CONSTRAINT を作り、中間スキーマに入れてある決まり(H9)を足す。
+    """タスクマスタから H1–H5・H8 の CONSTRAINT を作り、中間スキーマに入れてある決まり(H9・H10)を足す。
 
-    両方式の採点に同じものを使う。H9 には「できれば」(soft)のものも含む。
+    両方式の採点に同じものを使う。H9・H10 には「できれば」(soft)のものも含む。
     """
     def hard(cid: str, type_: str, **params) -> Constraint:
         return Constraint(constraint_id=cid, type=type_, hardness=Hardness.hard, params=params)
@@ -205,8 +231,8 @@ def run_hard_checks(schema: IntermediateSchema, assignments: Iterable[Assignment
     violations: list[Violation] = []
     unmet: list[Violation] = []
     for c in constraints:
-        if c.type == "person" and c.hardness == Hardness.soft:
-            unmet += _check_person(c, ctx, rules)
+        if c.type in PEOPLE_TYPES and c.hardness == Hardness.soft:
+            unmet += CHECKERS[c.type](c, ctx, rules)
         if c.hardness != Hardness.hard or c.type in NOT_EVALUATED:
             continue
         if c.type not in CHECKERS:

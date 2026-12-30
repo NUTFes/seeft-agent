@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from seeft_eval.config import (
     BreakFairnessParams, BreakParams, FatigueParams, StintParams, WarpParams, WishParams)
 from seeft_eval.context import EvalContext
+from seeft_eval.member_rules import MemberParams, known_who
 from seeft_eval.people_rules import PersonParams
 from seeft_normalize.schema import Constraint, Hardness, IntermediateSchema, Task
 
@@ -62,6 +63,7 @@ PARAMS: dict[str, type[BaseModel]] = {
     "level_fit": LevelFitParams,
     "meal": MealParams,
     "person": PersonParams,
+    "member": MemberParams,
     **ROSTER_PARAMS,
 }
 HARD_ONLY = {"uniqueness", "availability", "staff_max", "level_fit", "meal"}
@@ -91,7 +93,7 @@ def parse_declarations(items: Iterable[dict | Constraint],
                        schema: IntermediateSchema) -> list[Constraint]:
     tasks = {t.task_id: t for t in schema.tasks}
     bureaus = schema.bureaus
-    people = {p.person_id for p in schema.people}
+    people, terms = {p.person_id for p in schema.people}, known_who(schema)
     out: list[Constraint] = []
     errors: list[str] = []
     seen: set[str] = set()
@@ -126,6 +128,7 @@ def parse_declarations(items: Iterable[dict | Constraint],
         if getattr(params, "task_id", None) not in tasks.keys() | {None}:
             errors.append(f"{label}: task_id「{params.task_id}」は対象のタスクにない")
         errors += [f"{label}: people「{x}」は名簿にない" for x in getattr(params, "people", []) if x not in people]
+        errors += [f"{label}: who「{x}」は使えない" for x in getattr(params, "who", []) if x not in terms]
         # タスクマスタの管轄が名簿にないときは、担当できる人がいない業務として解く。
         # 1件の書き間違いで、全体が作れなくなるのを防ぐため
         task = tasks.get(getattr(params, "task_id", None))

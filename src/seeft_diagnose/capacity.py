@@ -52,7 +52,7 @@ class Capacity:
         have[ALL] = [everyone[i] for i in range(len(slots))]
         return cls(slots, {tid: {index[s] for s in ctx.active_slots(t)}
                            for tid, t in tasks.items()}, tasks, have,
-                   Counter(tid for tid, pid in PeopleRules.of(ctx, schema.constraints).invited
+                   Counter(tid for tid, pid in PeopleRules.of(ctx, schema.constraints).exempt
                            if not belongs(ctx.people[pid].bureau, tasks[tid].owner_bureau)))
 
     def demand(self, group: str, t: Task) -> int:

@@ -1,6 +1,6 @@
-"""特定の人を入れる・入れない決まりを、ファイルから中間スキーマに入れる。
+"""誰を入れるかの決まり(特定の人、部門・車など)を、ファイルから中間スキーマに入れる。
 
-    # 備考に名前がある業務を抜き出して、下書きを作る(人が確かめて直す)
+    # 備考に名前や部門・車などがある業務を抜き出して、下書きを作る(人が確かめて直す)
     uv run python -m seeft_rules.people 中間スキーマJSON --draft 決まり.local.yaml
     # 決まりを中間スキーマに入れる。後のコマンドには、できた JSON を渡す
     uv run python -m seeft_rules.people 中間スキーマJSON 決まり.local.yaml --out 決まり入り.json
@@ -15,6 +15,12 @@
       終了: "12:00"
     - 入れない: [姓 名]             # 業務を書かなければ、すべての業務
       開始: "20:00"
+    - 業務: 氷購入
+      どんな人: 車を出せる人        # [局長, 部門長] のように並べれば、どれかに当てはまる人
+      何人: 1人以上                 # だけ / 1人以上 / 2人まで / ちょうど2人 / 入れない
+
+「どんな人」に書けるもの: 〇〇部門、〇〇局、他局、委員長などの役職、B1〜D3、院生、新入生、男性、女性、車を出せる人、
+準中型免許のある人、検便を出した人、テントを立てられる人。名簿の欄が空欄の人は、当てはまらないとみなす。
 
 書かなくてよい項目: 開始・終了、離れてよい(分)、できれば(true なら、守れなくても違反にしない)、元の文。
 「離れてよい」を書かなければ、連続稼働の上限(4時間)より長い業務では、休憩の分(2時間)だけ離れてよいとみなす。
@@ -33,13 +39,17 @@ import yaml
 
 from seeft_eval.config import load_config
 from seeft_eval.context import EvalContext
-from seeft_eval.people_rules import TYPE, PeopleRules, PersonParams
+from seeft_eval.hard_checks import PEOPLE_TYPES
+from seeft_eval.member_rules import MemberParams, matches
+from seeft_eval.people_rules import PeopleRules, PersonParams
 from seeft_normalize.schema import Constraint, IntermediateSchema
 from seeft_normalize.source import clean, name_key, pad_time
 from seeft_normalize.slots import TIME_TO_INDEX
 
+from .members import HOW, draft_members, members_text, read_count, read_who, vocabulary
+
 BOUNDS = {"入れる": "all", "だれか入れる": "any", "入れない": "none"}
-KEYS = {"業務", *BOUNDS, "開始", "終了", "離れてよい", "できれば", "元の文"}
+KEYS = {"業務", *BOUNDS, "どんな人", "何人", "開始", "終了", "離れてよい", "できれば", "元の文"}
 SLOT_MINUTES = 15
 
 
@@ -73,12 +83,14 @@ def read_rules(items, schema: IntermediateSchema) -> list[Constraint]:
     for t in schema.tasks:
         tasks[clean(t.name)].append(t)
         tasks[t.task_id].append(t)
+    words = vocabulary(schema)
     out, errors = [], []
     for i, x in enumerate(items, start=1):
         said = [k for k in BOUNDS if k in x]
         bad = [f"知らない項目「{k}」{_near(str(k), KEYS)}" for k in x if k not in KEYS]
-        if len(said) != 1:
-            bad.append(f"「{'」「'.join(BOUNDS)}」のどれか1つを書く")
+        member = "どんな人" in x or "何人" in x
+        if len(said) + member != 1:
+            bad.append(f"「{'」「'.join(BOUNDS)}」「どんな人」のどれか1つを書く")
         names = [n for k in said for n in (x[k] if isinstance(x[k], list) else [x[k]])]
         if said and not any(n for n in names):
             bad.append("人の名前がない")
@@ -88,13 +100,26 @@ def read_rules(items, schema: IntermediateSchema) -> list[Constraint]:
                 pids.append(pid)
             else:
                 bad.append(f"名簿にない名前「{n}」{_near(name_key(str(n)), people)}")
+        who, count = [], None
+        if member:
+            for w in filter(None, x["どんな人"] if isinstance(x.get("どんな人"), list) else [x.get("どんな人")]):
+                if found := read_who(w, words):
+                    who += found
+                else:
+                    bad.append(f"「どんな人」に書けない語、または名簿に1人もいない部門「{w}」{_near(name_key(str(w)), words)}")
+            if not x.get("どんな人"):
+                bad.append("「どんな人」がない")
+            if not (count := read_count(x.get("何人") or "")):
+                bad.append(f"「何人」は、{HOW}で書く: {x.get('何人') or '空欄'}")
+            if "離れてよい" in x:
+                bad.append("「離れてよい」を書けるのは「入れる」だけ")
         same = tasks.get(clean(x.get("業務")), []) if x.get("業務") else []
         if x.get("業務") and not same:
             bad.append(f"この日にない業務「{x['業務']}」{_near(clean(x['業務']), tasks)}")
         elif len(same) > 1:
             bad.append(f"「{x['業務']}」が{len(same)}つある。名前の代わりに番号で書く: "
                        + "、".join(f"{t.task_id}({t.start_time}〜{t.end_time})" for t in same))
-        elif said and not same and said != ["入れない"]:
+        elif (said or member) and not same and said != ["入れない"]:
             bad.append("「業務」を書く(省略できるのは「入れない」だけ)")
         elif same and schema.is_meal(same[0]):
             bad.append(f"「{x['業務']}」は食事なので、人を指定できない")
@@ -112,10 +137,12 @@ def read_rules(items, schema: IntermediateSchema) -> list[Constraint]:
         if bad:
             errors += [f"{i}件目({x.get('業務') or '業務なし'}): {b}" for b in bad]
             continue
-        bound = BOUNDS[said[0]]
+        bound = count[0] if member else BOUNDS[said[0]]
         try:
-            params = PersonParams(task_id=same[0].task_id if same else None, people=pids, bound=bound,
-                                  leave=(leave or 0) // SLOT_MINUTES, **times)
+            params = (MemberParams(task_id=same[0].task_id, who=list(dict.fromkeys(who)), bound=bound, n=count[1], **times)
+                      if member else
+                      PersonParams(task_id=same[0].task_id if same else None, people=pids, bound=bound,
+                                   leave=(leave or 0) // SLOT_MINUTES, **times))
         except ValueError as e:
             errors += [f"{i}件目: {d['msg'].removeprefix('Value error, ')}" for d in e.errors()]
             continue
@@ -125,9 +152,13 @@ def read_rules(items, schema: IntermediateSchema) -> list[Constraint]:
             errors.append(f"{i}件目({x['業務']}): 業務の時間({same[0].start_time or '空欄'}〜"
                           f"{same[0].end_time or '空欄'})に、当てはまるコマがない")
             continue
-        if bound == "all" and leave is None and len(slots) > config.fatigue.max_consecutive_slots:
+        if member and not any(matches(p, who, same[0].owner_bureau) for p in schema.people):
+            errors.append(f"{i}件目({x['業務']}): 「{x['どんな人']}」に当てはまる人が、名簿に1人もいない")
+            continue
+        if not member and bound == "all" and leave is None and len(slots) > config.fatigue.max_consecutive_slots:
             params.leave = config.break_.block_len_slots * config.break_.min_blocks
-        out.append(Constraint(constraint_id=f"H9:{i}", type=TYPE, hardness="soft" if x.get("できれば") else "hard",
+        out.append(Constraint(constraint_id=f"H{10 if member else 9}:{i}", type="member" if member else "person",
+                              hardness="soft" if x.get("できれば") else "hard",
                               raw_text=clean(x.get("元の文")) or None, params=params.model_dump(exclude_none=True)))
     if errors:
         raise RuleError(errors)
@@ -135,15 +166,15 @@ def read_rules(items, schema: IntermediateSchema) -> list[Constraint]:
 
 
 def apply_rules(schema: IntermediateSchema, rules: list[Constraint]) -> IntermediateSchema:
-    """前に入れた人の決まりは、置き換える。"""
+    """前に入れた決まりは、置き換える。"""
     return schema.model_copy(update={
-        "constraints": [c for c in schema.constraints if c.type != TYPE] + rules})
+        "constraints": [c for c in schema.constraints if c.type not in PEOPLE_TYPES] + rules})
 
 
 def draft(schema: IntermediateSchema) -> tuple[list[dict], list[str]]:
-    """備考に名簿の名前がある業務を抜き出す。(決まりの下書き, 人が決めること)
+    """備考に名簿の名前や、部門・車などがある業務を抜き出す。(決まりの下書き, 人が決めること)
 
-    名前があれば「入れる」とみなすだけで、文の意味は読まない。必ず人が確かめる。
+    名前があれば「入れる」、部門などがあれば「1人以上」か「だけ」とみなすだけで、文の意味は読まない。必ず人が確かめる。
     """
     keys: dict[str, set[str]] = defaultdict(set)
     names = {p.person_id: p.name for p in schema.people}
@@ -152,8 +183,9 @@ def draft(schema: IntermediateSchema) -> tuple[list[dict], list[str]]:
         for k in {name_key(p.name), parts[0], parts[-1]}:
             if len(k) > 1:  # 1文字の姓は、ふつうの語と見分けられない
                 keys[k].add(p.person_id)
-    items, asks = [], []
+    items, asks, words = [], [], vocabulary(schema)
     for t in schema.tasks:
+        key = t.task_id if sum(x.name == t.name for x in schema.tasks) > 1 else t.name
         rest, found = name_key(t.remark_raw or ""), []
         for k in sorted(keys, key=lambda k: (-len(k), k)):
             if (at := rest.find(k)) >= 0:
@@ -165,17 +197,22 @@ def draft(schema: IntermediateSchema) -> tuple[list[dict], list[str]]:
                 who = "、".join(f"{names[p]}" for p in sorted(keys[k]))
                 asks.append(f"{t.name}({t.task_id}): 「{k}」は誰か({who})")
         if sure:
-            same = sum(x.name == t.name for x in schema.tasks) > 1
-            items.append({"業務": t.task_id if same else t.name, "入れる": list(dict.fromkeys(sure)),
+            items.append({"業務": key, "入れる": list(dict.fromkeys(sure)),
                           "元の文": clean(t.remark_raw)})
+        members, unsure = draft_members(t, schema, words)
+        items += [m | {"業務": key, "元の文": clean(t.remark_raw)} for m in members]
+        asks += unsure
     return items, asks
 
 
 def describe_rule(c: Constraint, schema: IntermediateSchema) -> str:
     names = {p.person_id: p.name for p in schema.people}
     task = next((t.name for t in schema.tasks if t.task_id == c.params.get("task_id")), "すべての業務")
+    start, end = c.params.get("start"), c.params.get("end")
+    when = f" {start or '始め'}〜{end or '終わり'}" if start or end else ""
+    if c.type == "member":
+        return f"{task}{when}: {members_text(c.params, schema)}" + ("(できれば)" if c.hardness == "soft" else "")
     p = PersonParams.model_validate(c.params)
-    when = f" {p.start or '始め'}〜{p.end or '終わり'}" if p.start or p.end else ""
     what = {"all": "を入れる", "any": "のだれかを入れる", "none": "を入れない"}[p.bound]
     return (f"{task}{when}: {'、'.join(names[x] for x in p.people)}{what}"
             + (f"(計{p.leave * SLOT_MINUTES}分までは離れてよい)" if p.leave else "")
@@ -196,14 +233,15 @@ def main() -> None:
         if Path(args.draft).exists():
             ap.error(f"{args.draft} がすでにある。直した後かもしれないので上書きしない")
         items, asks = draft(schema)
-        head = ["# 備考に名前がある業務の下書き。名前があれば「入れる」としただけで、文の意味は読んでいない。",
+        head = ["# 備考に名前や部門・車などがある業務の下書き。文の意味は読んでいない。",
+                "# 名前があれば「入れる」とした。部門・車などは、「のみ」などがあれば「だけ」、なければ「1人以上」とした。",
                 "# 元の文と見比べて直す。いらないものは消す。書き方: python -m seeft_rules.people --help"]
         if asks:
-            head += ["#", "# 次の名前は、名簿に2人以上いて決められないので、下書きに入れていない:",
+            head += ["#", "# 次のものは決められないので、下書きに入れていない:",
                      *(f"#   {a}" for a in asks)]
         Path(args.draft).write_text("\n".join(head) + "\n\n" + (yaml.safe_dump(
             items, allow_unicode=True, sort_keys=False, width=200) if items else "[]\n"), encoding="utf-8")
-        print(f"✓ wrote {args.draft}\n  下書き {len(items)}件、誰か決められない名前 {len(asks)}件")
+        print(f"✓ wrote {args.draft}\n  下書き {len(items)}件、決められないもの {len(asks)}件")
         return
     try:
         text = unicodedata.normalize("NFC", Path(args.rules).read_text(encoding="utf-8"))

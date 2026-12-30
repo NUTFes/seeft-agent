@@ -7,7 +7,7 @@
 種類
 - contradiction 矛盾:   誰がどう組んでも最低人数を満たせない。計算で証明できる
 - missing       記入漏れ: 判定に必要な値がない、または値どうしが食い違う
-- people        人の決まり: 特定の人を入れる・入れない決まりが、不在や別の決まりとぶつかる
+- people        人の決まり: 誰を入れるかの決まり(特定の人、部門・車など)が、不在や別の決まりとぶつかる
 - tight         余裕なし: 満たせるが、ほぼ全員が働き続けるので休憩を取れない
 - past_gap      実績との差: 過去の実際の配置が最低人数を大きく下回る(--past のときだけ)
 
@@ -28,6 +28,8 @@ from statistics import median
 from pydantic import BaseModel, Field
 
 from seeft_eval.context import EvalContext
+from seeft_eval.config import load_config
+from seeft_eval.member_rules import blank, matches, who_text
 from seeft_eval.people_rules import PeopleRules
 from seeft_normalize.schema import IntermediateSchema, Task, belongs
 from seeft_normalize.slots import N_SLOTS, _index_to_time
@@ -247,7 +249,7 @@ def _missing(schema: IntermediateSchema, cap: Capacity) -> list[Finding]:
 
 
 def _people(schema: IntermediateSchema) -> list[Finding]:
-    """特定の人を入れる・入れない決まりのうち、そのままでは守れないものと、例外として扱うもの。"""
+    """誰を入れるかの決まりのうち、そのままでは守れないものと、例外として扱うもの。"""
     ctx = EvalContext(schema, [])
     rules, index = PeopleRules.of(ctx, schema.constraints), {s: i for i, s in enumerate(ctx.slots)}
     who = lambda pid: f"{ctx.people[pid].name}({ctx.people[pid].bureau})"
@@ -280,11 +282,66 @@ def _people(schema: IntermediateSchema) -> list[Finding]:
         t = ctx.tasks[tid]
         if t.level == 3 and t.owner_bureau and not t.is_cross_bureau and not belongs(ctx.people[pid].bureau, t.owner_bureau):
             facts[tid].append(f"{t.owner_bureau}の人だけの業務だが、{who(pid)}が指名されている。例外として入れる")
+    _members(ctx, rules, facts, when)
     answers = last_answers(schema)
     return [Finding(kind="people", ask=ctx.tasks[tid].owner_bureau or ALL, title=_label(ctx.tasks[tid]),
                     facts=list(dict.fromkeys(xs)), task_ids=[tid], size=len(xs),
                     question="このままでよければ「今のままでよい」と答えてください。違えば、誰をいつ入れるかをメモに書いてください。")
             for tid, xs in facts.items() if answers.get(tid) != {}]
+
+
+def _members(ctx: EvalContext, rules: PeopleRules, facts: dict[str, list[str]], when) -> None:
+    """部門・車などの決まりについて、facts(業務 → 分かったこと)に足す。"""
+    long = load_config().fatigue.max_consecutive_slots
+    elsewhere = defaultdict(dict)  # (人, コマ) → 指名されている業務
+    for a in rules.always:
+        if a.rule.hardness == "hard":
+            for s in a.slots:
+                elsewhere[a.pid, s][a.task_id] = None
+
+    def can(pid: str, tid: str, sid: str) -> bool:
+        t = ctx.tasks[tid]
+        return (pid, sid) not in ctx.unavailable and not elsewhere[pid, sid].keys() - {tid} and rules.may_join(pid, sid, tid) and (
+            t.level != 3 or not t.owner_bureau or t.is_cross_bureau or belongs(ctx.people[pid].bureau, t.owner_bureau)
+            or (tid, pid) in rules.exempt)
+
+    def lacking(c, slots: Iterable[str], need: int, people: Iterable[str], rule: str) -> None:
+        t = ctx.tasks[c.params["task_id"]]
+        have = {s: sum(can(p, t.task_id, s) for p in people) for s in slots}
+        if short := [s for s, n in have.items() if n < need]:
+            busy = {(p, x) for p in people if matches(ctx.people[p], c.params["who"], t.owner_bureau)
+                    for s in short for x in elsewhere[p, s].keys() - {t.task_id}}
+            unknown = sum(blank(p, c.params["who"]) for p in ctx.people.values())
+            facts[t.task_id].append(
+                f"{rule}だが、入れるのは最少{min(have.values())}人({when(short)})"
+                + "".join(f"。{ctx.people[p].name}({ctx.people[p].bureau})は、同じ時間に「{ctx.tasks[x].name}」に指名されている"
+                          for p, x in sorted(busy))
+                + (f"。名簿の欄が空欄で、当てはまるか分からない人が{unknown}人いる" if unknown else ""))
+        elif len(tight := [s for s, n in have.items() if n == need]) > long:
+            facts[t.task_id].append(f"{rule}で、入れる人がちょうど{need}人しかいない({when(tight)})。その間は休憩を取れない")
+
+    for q in rules.quotas:
+        t, who = ctx.tasks[q.task_id], who_text(q.rule.params["who"])
+        if q.low and q.rule.hardness == "hard":
+            lacking(q.rule, q.slots, q.low, q.who, f"{who}を{q.low}人以上入れる決まり")
+            if t.max_staff is not None and q.low > t.max_staff:
+                facts[t.task_id].append(f"最大{t.max_staff}名に対し、{who}を{q.low}人以上入れる決まりがある")
+    only: dict[str, list[str]] = defaultdict(list)
+    rule = {}
+    for (tid, sid), bans in rules.closed.items():
+        for _, c in bans:
+            only[c.constraint_id].append(sid)
+            rule[c.constraint_id] = c
+    for cid, slots in only.items():
+        c, t = rule[cid], ctx.tasks[rule[cid].params["task_id"]]
+        who = who_text(c.params["who"])
+        if t.min_staff:
+            lacking(c, slots, t.min_staff, ctx.people,
+                    f"{who}{'だけにする' if c.params['bound'] == 'all' else 'を入れない'}決まりで、最低{t.min_staff}名")
+        guests = sum(tid == t.task_id and pid in ctx.people and not belongs(ctx.people[pid].bureau, t.owner_bureau)
+                     for tid, pid in rules.exempt - rules.invited)
+        if c.params["bound"] == "all" and guests and t.level == 3 and t.owner_bureau and not t.is_cross_bureau:
+            facts[t.task_id].append(f"{t.owner_bureau}の人だけの業務だが、{who}の決まりに合うほかの局の人が{guests}人いる。例外として入れる")
 
 
 def _tight(cap: Capacity) -> list[Finding]:
@@ -347,7 +404,7 @@ def to_markdown(findings: list[Finding]) -> str:
     lines = ["# ルールの確認票", "",
              " / ".join(f"{KINDS[k]} {n}件" for k, n in count.items() if n) or "問題は見つからなかった"]
     if not count["contradiction"]:
-        lines += ["", "食事の時間と特定の人の決まりを考えなければ、最低人数は、出勤できる人数の範囲ですべて満たせる。"]
+        lines += ["", "食事の時間と、誰を入れるかの決まりを考えなければ、最低人数は、出勤できる人数の範囲ですべて満たせる。"]
     by_ask = defaultdict(list)
     for f in findings:
         by_ask[f.ask].append(f)

@@ -20,7 +20,7 @@
   1つの業務を0人にしたり、担当局の人を全員抜いたりして、ほかの不足を消すような解を避けるため
 - 食事中の人は動かさない。手直しで食事がなくなった人だけ、別の時刻に入れ直す。
   それでも食事の時間帯に問題が残るときだけ、ほかの人の食事も、同じ時間帯の中でずらして解き直す
-- 特定の人を入れる・入れない決まり(H9)を、今より破らない。だれか1人を入れる決まりが手直しで破れたら、
+- 誰を入れるかの決まり(H9・H10)を、今より破らない。だれか1人を入れる決まりが手直しで破れたら、
   ほかの人を入れて直す
 - 仕事を足すと食事が新しく要るようになる人(昼から来る人を朝に入れるなど)は使わない
 """
@@ -37,10 +37,11 @@ from ortools.sat.python import cp_model
 from seeft_eval.config import load_config
 from seeft_eval.context import EvalContext
 from seeft_eval.hard_checks import build_hard_constraints
-from seeft_eval.people_rules import AnyOf, PeopleRules
+from seeft_eval.people_rules import AnyOf, PeopleRules, Quota
 from seeft_eval.soft_scores import rest_pattern
 from seeft_export.review import Problem, find_problems, worse_problems
 from seeft_method_b.declarations import staffed_tasks
+from seeft_method_b.people import marks, member_groups
 from seeft_normalize.schema import Assignment, AssignStatus, IntermediateSchema, belongs
 
 Cell = tuple[str, str]  # (person_id, slot_id)
@@ -97,7 +98,7 @@ def repair(schema: IntermediateSchema, before: Iterable[Assignment], edited: Ite
         """人を動かせば直るかもしれない問題。"""
         return {k: p for k, p in worse_problems(was, find_problems(schema, list(state.values()))).items()
                 if k[0] in ("staff_min", "staff_max", "meal") or (k[0] == "level_fit" and len(k) == 3)
-                or (k[0] == "person" and k[3] is None)}
+                or (k[0] in ("person", "member") and k[3] is None)}
 
     def badness(found: dict[tuple, Problem]) -> tuple[int, int, float]:
         return (sum(k[0] == "meal" for k in found), len(found),
@@ -185,12 +186,18 @@ class _Block:
             for sid in r.slots:
                 self.someone[r.task_id, sid].append(r)
         self.kept = {(a.pid, sid, a.task_id) for a in self.people.always for sid in a.slots}
+        self.quotas: dict[tuple[str, str], list[Quota]] = defaultdict(list)
+        for q in self.people.quotas:
+            for sid in q.slots if q.rule.hardness == "hard" else ():
+                self.quotas[q.task_id, sid].append(q)
         # だれか1人でよい決まりがある人と、入れない業務がある人は、同じ局の人と区別する。局の名前に
         # 印を足すだけなので、担当局の人かどうか(belongs)は同じように判定できる
         apart = {p for r in self.people.any_of for p in r.people} | {p for p, _ in self.people.banned}
-        self.bureau = {pid: f"{p.bureau}, #{pid}" if pid in apart else p.bureau
-                       for pid, p in self.ctx.people.items()}
-        self.apart = {self.bureau[pid]: pid for pid in apart}
+        # member の決まりは、この時間帯の業務の条件への当てはまり方が同じ人どうしをまとめる
+        groups = list(dict.fromkeys(g for sid, xs in member_groups(self.people, self.ctx).items() if sid in self.slots for g in xs))
+        tag = {pid: f"#{pid}" if pid in apart else (m := marks(pid, groups)) and f"#{m}" for pid in self.ctx.people}
+        self.bureau = {pid: f"{p.bureau}, {tag[pid]}" if tag[pid] else p.bureau for pid, p in self.ctx.people.items()}
+        self.apart = {self.bureau[pid]: pid for pid in self.ctx.people if tag[pid]}  # 札 → その札の人(の1人)
         staffed = {t.task_id for t in staffed_tasks(self.ctx, rules)}
         self.open = {sid: set() for sid in self.slots}
         for t in staffed:
@@ -270,7 +277,7 @@ class _Block:
         pid = self.apart.get(bureau)
         if pid and not self.people.may_join(pid, sid, t):
             return False
-        return level != 3 or belongs(bureau, owner) or (t, pid) in self.people.invited
+        return level != 3 or belongs(bureau, owner) or (t, pid) in self.people.exempt
 
     def _costs_a_meal(self, pid: str) -> set[str]:
         """仕事を足すと、いまは要らない食事が要るようになるコマ。要るのは、時間帯の前後まで働く人(H8)。"""
@@ -304,7 +311,10 @@ class _Block:
                 out.append((pid, choice))
                 chosen.add(pid)
         # 1人につき1つの食事だけをずらす。入れる決まりの人の食事は、ずらすと決まりを破ることがある
-        stay = {(pid, s) for pid, s, _ in self.kept}
+        stay = {(pid, s) for pid, s, _ in self.kept} | {
+            (pid, s) for (_, s), qs in self.quotas.items() for q in qs if q.tight(self.ctx, s) for pid in q.who} | {
+            (p, s) for r in self.people.any_of for s in r.slots for p in r.people
+            if sum((x, s) not in self.ctx.unavailable for x in r.people) == 1}
         for tid in sorted(self.shift & self.meals.keys(), key=lambda t: (len(self._window(t)), t)):
             for pid in sorted({p for s in self._window(tid) for p in self.ctx.members.get((tid, s), ())} - chosen):
                 at = [s for s in self.ctx.slots if self._job(pid, s) == tid]
@@ -350,7 +360,7 @@ class _Block:
                named: list[tuple[str, cp_model.IntVar]]) -> None:
         """業務 t のコマ sid の人数を制約する。others と owners は、動かせる人のうち担当局以外と担当局の人数。
 
-        named は、1人ずつ区別している人が入るかどうか。
+        named は、区別している人(の札)ごとの、入る人数。
         """
         level, owner = self.level.get(t, (1, ""))
         fixed = self.fixed[sid][t]
@@ -361,7 +371,47 @@ class _Block:
         low, high = self.low.get(t, 0), self.high.get(t)
         if any((p, sid) in self.pinned for p in fixed):
             cp.add(n >= (now if high is None else min(now, high)))
-        # 直す前からあった分(allowed)は違反に数えない。直した表(most)より悪くもしない
+        self._keep_count(cp, goals, n, low, high, was, now)
+        for q in self.quotas.get((t, sid), ()):
+            at = lambda ctx: len(q.present(ctx, sid))
+            eating = at(self.ctx) - len(q.who & self.ctx.members.get((t, sid), set()))
+            there = sum(p in q.who for p in fixed) + eating + sum(v for p, v in named if p in q.who)
+            self._keep_count(cp, goals, there, q.low, q.high, at(self.old), at(self.ctx))
+        led = lambda members: not members or any(belongs(self.bureau[p], owner) for p in members)
+        led_now = led(self.ctx.members.get((t, sid), ()))
+        if level == 2 and (led_now or led(before)):
+            present, alone = cp.new_bool_var(""), cp.new_bool_var("")
+            cp.add(inside + owners >= present)
+            cp.add(len(fixed) - inside + others <= len(self.bureau) * (present + alone))
+            if led_now:
+                cp.add(alone == 0)
+            else:
+                goals.violations.append(alone)
+        for r in self.someone.get((t, sid), ()):
+            here = [p for p in r.people if (p, sid) not in self.ctx.unavailable]
+            if len(here) == 1 and self._job(here[0], sid) in self.ctx.meals:  # 1人だけなら、食事中はいなくてよい
+                continue
+            met = lambda members: bool(set(here) & set(members))
+            if met(fixed) or not (met(before) or met(self.ctx.members.get((t, sid), ()))):
+                continue
+            there = sum(v for p, v in named if p in here)
+            if met(self.ctx.members.get((t, sid), ())):
+                cp.add(there >= 1)
+            else:
+                lost = cp.new_bool_var("")
+                cp.add(there + lost >= 1)
+                goals.violations.append(lost)
+        if target := self.ctx.tasks[t].opt_staff:
+            below = cp.new_int_var(0, target, "")
+            cp.add(below >= target - n)
+            goals.costs.append(BELOW_TARGET * below)
+
+    @staticmethod
+    def _keep_count(cp: cp_model.CpModel, goals: _Goals, n, low: int, high: int | None, was: int, now: int) -> None:
+        """人数 n を low 以上 high 以下に近づける。was は直す前、now は直した表の人数。
+
+        直す前からあった分(allowed)は違反に数えない。直した表(most)より悪くもしない。
+        """
         allowed, most = max(0, low - was), max(0, low - now)
         if most <= allowed:
             cp.add(n >= low - most)
@@ -379,34 +429,6 @@ class _Block:
                 over = cp.new_bool_var("")
                 cp.add(n <= allowed + (most - allowed) * over)
                 goals.violations.append(over)
-        led = lambda members: not members or any(belongs(self.bureau[p], owner) for p in members)
-        led_now = led(self.ctx.members.get((t, sid), ()))
-        if level == 2 and (led_now or led(before)):
-            present, alone = cp.new_bool_var(""), cp.new_bool_var("")
-            cp.add(inside + owners >= present)
-            cp.add(len(fixed) - inside + others <= len(self.bureau) * (present + alone))
-            if led_now:
-                cp.add(alone == 0)
-            else:
-                goals.violations.append(alone)
-        for r in self.someone.get((t, sid), ()):
-            here = [p for p in r.people if (p, sid) not in self.ctx.unavailable]
-            if len(here) < 2:  # 1人だけなら、代わりはいない
-                continue
-            met = lambda members: bool(set(here) & set(members))
-            if met(fixed) or not (met(before) or met(self.ctx.members.get((t, sid), ()))):
-                continue
-            there = sum(v for p, v in named if p in here)
-            if met(self.ctx.members.get((t, sid), ())):
-                cp.add(there >= 1)
-            else:
-                lost = cp.new_bool_var("")
-                cp.add(there + lost >= 1)
-                goals.violations.append(lost)
-        if target := self.ctx.tasks[t].opt_staff:
-            below = cp.new_int_var(0, target, "")
-            cp.add(below >= target - n)
-            goals.costs.append(BELOW_TARGET * below)
 
     # ---- 1. 人数 ----
 

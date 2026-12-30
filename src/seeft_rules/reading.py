@@ -7,8 +7,7 @@
   人数では bound: opt にする
 - 上限か下限か書かれていない人数(「他局員：4人」)は、推測せず bound: stated にする
 
-ソルバーがまだ扱えない条件(member の多くと person、時間帯ごとの人数)も含む。実際の備考の
-ほとんどが、それを書いているため。
+ソルバーがまだ扱えない条件(時間帯ごとの人数、member の stated)も含む。実際の備考に書かれているため。
 """
 
 from __future__ import annotations
@@ -17,15 +16,9 @@ from typing import Annotated, Literal, Union
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, model_validator
 
+from seeft_eval.member_rules import FLAGS, OTHER, known_who
 from seeft_normalize.schema import IntermediateSchema
 from seeft_normalize.slots import TIME_TO_INDEX
-
-OTHER = "bureau:他局"  # 業務の担当局でない局
-FLAGS = {"rookie": "新入生", "car": "車を出せる人", "license": "準中型免許のある人",
-         "health_check": "検便を出した人", "tent": "テントを立てられる人"}
-GENDERS = {"gender:男性", "gender:女性"}
-GRADES = {f"grade:{g}" for g in ("B1", "B2", "B3", "B4", "M1", "M2", "D1", "D2", "D3")}
-ROLES = {f"role:{r}" for r in ("委員長", "副委員長", "局長", "副局長", "部門長")}
 
 Time = Annotated[str, Field(pattern=r"^([01]\d|2[0-4]):(00|15|30|45)$")]
 
@@ -122,11 +115,6 @@ class Reading(_Rule):
 
 
 _READING = TypeAdapter(Reading)
-
-
-def known_who(schema: IntermediateSchema) -> set[str]:
-    return {f"bureau:{b}" for b in schema.bureaus} | {OTHER, *FLAGS, *GENDERS, *GRADES, *ROLES} | {
-        f"dept:{d}" for p in schema.people for d in p.affiliations}
 
 
 def parse_reading(raw, schema: IntermediateSchema) -> tuple[Reading | None, list[str]]:

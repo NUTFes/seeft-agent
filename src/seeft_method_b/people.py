@@ -1,8 +1,9 @@
-"""人の決まり(type「person」)を、方式Bの2つの段階で使える形にする。
+"""誰を入れるかの決まり(type「person」「member」)を、方式Bの2つの段階で使える形にする。
 
 人数を決める段階は、同じ局の人を区別しない。決まりのある人だけは、決まりのあるコマに限って
 別の「局」として扱い、1人ずつ区別する。局の名前に印を足した「企画局, #P001」のような札を使うので、
 担当局の人かどうか(belongs)は、札のままでも判定できる。
+member(部門・車など)は、そのコマの業務の条件に同じように当てはまる人どうしを、同じ札にまとめる。
 """
 
 from __future__ import annotations
@@ -12,7 +13,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 
 from seeft_eval.context import EvalContext
-from seeft_eval.people_rules import AnyOf, PeopleRules
+from seeft_eval.people_rules import AnyOf, PeopleRules, Quota
 from seeft_normalize.schema import Constraint, belongs
 
 Cell = tuple[str, str]  # (person_id, slot_id)
@@ -26,6 +27,7 @@ class Placement:
     allowed: dict[tuple[str, str], set[str]] = field(default_factory=dict)  # (札, コマ) → 入れる業務
     fixed: dict[Cell, tuple[str, bool]] = field(default_factory=dict)  # → (業務, 「できれば」か)
     any_of: dict[str, list[AnyOf]] = field(default_factory=lambda: defaultdict(list))  # コマ → 決まり
+    quotas: dict[str, list[Quota]] = field(default_factory=lambda: defaultdict(list))  # コマ → 決まり
 
     def label(self, ctx: EvalContext, pid: str, sid: str) -> str:
         return self.labels.get((pid, sid)) or ctx.people[pid].bureau
@@ -57,12 +59,42 @@ def place(ctx: EvalContext, constraints: Iterable[Constraint], active: dict[str,
         level = levels.get(tid)
         return rules.may_join(pid, sid, tid) and (
             not level or level["level"] != 3 or belongs(ctx.people[pid].bureau, level["owner_bureau"])
-            or (tid, pid) in rules.invited)
+            or (tid, pid) in rules.exempt)
 
-    for pid, sid in sorted(named | {c for c in rules.banned if c not in ctx.unavailable}):
+    for q in rules.quotas:
+        for s in q.slots:
+            out.quotas[s].append(q)
+    groups = member_groups(rules, ctx)
+    for pid, sid in sorted(named | {c for c in rules.banned.keys() | {
+            (p, s) for s in groups for p in ctx.people if marks(p, groups[s])} if c not in ctx.unavailable}):
         # 入れない業務が同じ人どうしは、区別しなくてよい
         tag = f"#{pid}" if (pid, sid) in named else "#-" + "-".join(
-            sorted(t or "*" for t, _ in rules.banned[pid, sid]))
+            sorted(t or "*" for t, _ in rules.banned.get((pid, sid), ()))) + marks(pid, groups.get(sid, ()))
         label = out.labels[pid, sid] = f"{ctx.people[pid].bureau}, {tag}"
-        out.allowed[label, sid] = {t for t, slots in active.items() if sid in slots and fits(pid, sid, t)}
+        if (label, sid) not in out.allowed:
+            out.allowed[label, sid] = {t for t, slots in active.items() if sid in slots and fits(pid, sid, t)}
     return out
+
+
+def member_groups(rules: PeopleRules, ctx: EvalContext) -> dict[str, list[frozenset[str]]]:
+    """コマ → そのコマで区別が要る人の集まり。どの集まりに入るかが同じ人どうしは、区別しなくてよい。"""
+    out: dict[str, list[frozenset[str]]] = defaultdict(list)
+    for (_, sid), bans in rules.closed.items():
+        out[sid] += [people for people, _ in bans]
+    for q in rules.quotas:
+        for sid in q.slots:
+            out[sid].append(q.who)
+    # 担当局だけの業務に例外で入れる人は、同じ局のほかの人と区別する
+    guests = defaultdict(set)
+    for tid, pid in rules.exempt:
+        if (t := ctx.tasks[tid]).level == 3 and not belongs(ctx.people[pid].bureau, t.owner_bureau):
+            guests[tid].add(pid)
+    for tid in sorted(guests):
+        for sid in ctx.active_slots(ctx.tasks[tid]):
+            if sid in out:
+                out[sid].append(frozenset(guests[tid]))
+    return {sid: list(dict.fromkeys(sets)) for sid, sets in out.items()}
+
+
+def marks(pid: str, groups: Iterable[frozenset[str]]) -> str:
+    return "".join(f"+{i}" for i, people in enumerate(groups) if pid in people)

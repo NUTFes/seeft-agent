@@ -23,6 +23,7 @@ from openpyxl import load_workbook
 from seeft_eval.config import load_config
 from seeft_eval.context import EvalContext
 from seeft_eval.hard_checks import build_hard_constraints, run_hard_checks
+from seeft_eval.member_rules import who_text
 from seeft_eval.report import load_pins, load_shift, save_shift
 from seeft_eval.soft_scores import is_rest_exempt, rest_pattern, run_soft_scores
 from seeft_eval.violation import Violation
@@ -204,6 +205,15 @@ def find_problems(schema: IntermediateSchema, shift: list[Assignment]) -> dict[t
         elif v.type == "person":
             key, problem = _person_problem(v, params, ctx, slot, who)
             out[key] = problem
+        elif v.type == "member":
+            who_, bound, n = who_text(params["who"]), params["bound"], len(v.cells)
+            if bound in ("all", "none"):
+                out[v.type, v.constraint_id, slot, pid] = Problem(
+                    task.name, f"{who_}{'だけの' if bound == 'all' else 'を入れない'}業務に、{who(pid)}が入っている", slot=slot)
+            else:
+                want = {"min": "{}人以上", "max": "{}人まで", "exact": "ちょうど{}人"}[bound].format(params["n"])
+                out[v.type, v.constraint_id, slot, None] = Problem(
+                    task.name, f"{who_}を{want}にする決まりに対して{n}人", abs(params["n"] - n), slot, f"{n}人")
         else:
             out[v.type, v.constraint_id, v.message] = Problem(v.type, v.message, slot=slot)
     windows = {t.task_id: set(ctx.active_slots(t)) for t in ctx.tasks.values() if t.start_time and t.end_time}

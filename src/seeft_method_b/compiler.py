@@ -3,7 +3,8 @@
 変数は count[タスク, コマ, 局] = その局から出す人数。person のほかの type は人数と局だけで
 決まるので、同じ局の人を区別しない。区別すると変数が約100倍になり、最適性を証明できない。
 誰を入れるかは roster.py で決める。
-person の決まりがある人だけは、1人ずつ区別する(people.py)。
+person の決まりがある人だけは、1人ずつ区別する。member の決まりは、条件に当てはまるかどうかで
+局の人をさらに分ける(people.py)。
 
 コマをまたぐ制約は食事だけなので、食事の時間帯は1つに、ほかはコマごとに別のモデルにして解く。
 速いうえ、1スレッドで解けるので、同じ入力なら必ず同じ結果になる
@@ -16,7 +17,9 @@ person の決まりがある人だけは、1人ずつ区別する(people.py)。
 2. 1 の件数を増やさずに、足りない人数の合計を最小にする
    (1 だけだと、大人数の業務を0人にして他を満たす解が選ばれやすい)
 3. 1 と 2 を保ったまま、soft の点を最大にする
-person の決まりがあれば、1 の前に、守れない数を最小にする。名前を挙げた頼みなので、人数より優先する。
+person・member の決まりがあれば、1 の前に、守れない数を最小にする。人数より優先する。
+両方は守れないときは、名前を挙げた person を優先する。
+member の人数に足りない分は、2 に含める。
 「できれば」のものは、2 の後に最小にする。
 
 在席一意性(H1)と不在尊重(H2)は、宣言がなくても常に守る。
@@ -27,7 +30,7 @@ person の決まりがあれば、1 の前に、守れない数を最小にす�
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Container, Iterable
 from dataclasses import dataclass, field
 from itertools import islice
 from math import ceil
@@ -41,6 +44,7 @@ from .declarations import ROSTER_PARAMS, staffed_tasks
 from .people import Placement, place
 
 SCALE = 1000  # soft の点を整数にする倍率
+NAME_FIRST = 100  # person の決まり1つを、member の決まりいくつ分より優先するか
 _Row = dict[str, cp_model.IntVar]  # 局 → 人数
 
 
@@ -69,7 +73,7 @@ class _Model:
     rewards: list = field(default_factory=list)  # soft の点(SCALE 倍の整数)
     has_target: set[str] = field(default_factory=set)  # 適性人数が宣言されたタスク
     apart: set[str] = field(default_factory=set)  # 区別した人の札
-    unmet: list = field(default_factory=list)   # 守れない person の決まり
+    unmet: list = field(default_factory=list)   # 守れない person・member の決まり
     wishes: list = field(default_factory=list)  # そのうち「できれば」のもの
 
     @classmethod
@@ -138,12 +142,12 @@ COMPILERS: dict[str, Callable[[Constraint, _Model, _Row], None]] = {
 }
 # 宣言がなくても常に守るので、モデルに加える処理がない type
 ALWAYS_ON = {"uniqueness", "availability"}
-CROSS_SLOT = {"meal", "person"}  # コマをまたぐか、人を区別するので、plan_headcount で直接扱う type
+CROSS_SLOT = {"meal", "person", "member"}  # コマをまたぐか、人を区別するので、plan_headcount で直接扱う type
 
 
 def _people(m: _Model, people: Placement, ctx: EvalContext, capacity: Counter[str],
-            eating: dict[str, list]) -> None:
-    """person の決まりのうち、このコマで守れないものを表す変数を加える。"""
+            eating: dict[str, list], fed: Container[tuple[str, str]]) -> None:
+    """person・member の決まりのうち、このコマで守れないものを表す変数を加える。"""
     def want(tid: str, pids: list[str], soft: bool) -> None:
         labels = [b for p in pids if (b := people.label(ctx, p, m.slot_id)) in capacity]
         if not labels:
@@ -153,13 +157,35 @@ def _people(m: _Model, people: Placement, ctx: EvalContext, capacity: Counter[st
         meal = sum(eating.get(labels[0], [])) if len(labels) == 1 else 0
         lost = m.cp.new_bool_var("")
         m.cp.add(there + meal + lost >= 1)
-        (m.wishes if soft else m.unmet).append(lost)
+        (m.wishes if soft else m.unmet).append(lost if soft else NAME_FIRST * lost)
 
     for (pid, sid), (tid, soft) in people.fixed.items():
         if sid == m.slot_id:
             want(tid, [pid], soft)
     for r in people.any_of.get(m.slot_id, ()):
         want(r.task_id, list(r.people), r.rule.hardness != "hard")
+    for q in people.quotas.get(m.slot_id, ()):
+        here = [p for p in q.who if (p, m.slot_id) not in ctx.unavailable]
+        labels = sorted({b for p in here if (b := people.label(ctx, p, m.slot_id)) in capacity})
+        row, soft = m.counts.get(q.task_id, {}), q.rule.hardness != "hard"
+        there = sum(row[b] for b in labels if b in row)
+        if q.low:
+            if len(here) <= q.low:  # 代わりがいなければ、食事中でもよい
+                there += sum(x for b in labels for x in eating.get(b, []))
+                there += sum((p, m.slot_id) in fed for p in here)
+            missing = m.cp.new_int_var(0, q.low, "")
+            m.cp.add(there + missing >= q.low)
+            if soft:
+                m.wishes.append(missing)
+            else:
+                lost = m.cp.new_bool_var("")
+                m.cp.add(missing <= q.low * lost)
+                m.unmet.append(lost)
+                m.missing.append(missing)
+        if q.high is not None:
+            over = m.cp.new_int_var(0, m.size if soft else 0, "")
+            m.cp.add(there <= q.high + over)
+            m.wishes += [over] if soft else []
 
 
 def _solve(cp: cp_model.CpModel, models: list[_Model], extra: list[cp_model.IntVar],
@@ -256,7 +282,7 @@ def plan_headcount(schema: IntermediateSchema, constraints: Iterable[Constraint]
                            not in ctx.unavailable and (p.person_id, sid) not in plan.meals)
         m = _Model.create(sid, [tid for tid, slots in active.items() if sid in slots],
                           capacity, cp, eating or {}, people.allowed)
-        _people(m, people, ctx, capacity, eating or {})
+        _people(m, people, ctx, capacity, eating or {}, plan.meals)
         for tid, row in m.counts.items():
             for c in by_task[tid]:
                 COMPILERS[c.type](c, m, row)

@@ -233,6 +233,13 @@ def test_repair_brings_in_another_named_person():
     assert jobs(r.shift) == {"C": "T"} and not find_problems(s, r.shift).keys() & {("person", "a", 0, None)}
 
 
+def test_repair_keeps_the_only_person_of_an_any_rule():
+    s = with_rules(make_schema(ONE | dict(task_id="T")), rule("a", "any", "B", task="T"))
+    before = put("B", "T", 0)
+    edited, pins = edit(before, ("C", 0, "T"))  # 最大1名を超えた。B は外せない
+    assert jobs(repair(s, before, edited, pins).shift) == {"B": "T", "C": "T"}
+
+
 def test_repair_does_not_use_a_banned_person():
     s = with_rules(make_schema(ONE | dict(task_id="T")), rule("a", "none", "B", task="T"), rule("b", "none", "C"))
     before = put("A", "T", 0)
