@@ -1,4 +1,4 @@
-"""Hard 制約(H1–H8)のチェック。SCORING.md §3.1 準拠。
+"""Hard 制約(H1–H9)のチェック。SCORING.md §3.1 準拠。
 
 違反の数え方
 - H1 在席一意性: 人 × コマ
@@ -6,6 +6,7 @@
 - H3/H4 人数:    タスク × 稼働コマ(開始時刻 <= コマ < 終了時刻)
 - H5 レベル適合: L3 は 人 × コマ、L2 は タスク × コマ
 - H8 食事:       人 × 食事。食事の時間帯の前後まで働いているのに、食事がない
+- H9 特定の人: all は 人 × 決まり、any は 決まり × コマ、none は 人 × コマ(決まりは委員が決めたもの)
 - H6 キーマン / H7 ワープ: 判定に使うデータが未整備のため評価しない。
   0件と区別できるように not_evaluated で返す
 """
@@ -22,6 +23,7 @@ from seeft_normalize.schema import (
     AssignStatus, Assignment, Constraint, Hardness, IntermediateSchema, belongs)
 
 from .context import EvalContext
+from .people_rules import PeopleRules, empty_slots, missing_slots
 from .violation import Violation
 
 NOT_EVALUATED = {
@@ -34,7 +36,8 @@ class HardCheckResult(BaseModel):
     violations: list[Violation]
     counts: dict[str, int]         # type → 違反件数(0件の type も含む)
     not_evaluated: dict[str, str]  # type → 評価しなかった理由
-    # H1–H8 では違反にならないが、多ければシフト表を疑うべき割り当て(人 × コマ)
+    unmet_wishes: list[Violation] = []  # 「できれば」の決まりのうち、守れていないもの。違反には数えない
+    # H1–H9 では違反にならないが、多ければシフト表を疑うべき割り当て(人 × コマ)
     assigned_outside_window: int   # タスクの稼働時間外
     assigned_out_of_scope: int     # 対象(day × weather)にない task_id
 
@@ -53,7 +56,7 @@ def _violation(c: Constraint, message: str, **kwargs) -> Violation:
     return Violation(constraint_id=c.constraint_id, type=c.type, message=message, **kwargs)
 
 
-def _check_uniqueness(c: Constraint, ctx: EvalContext) -> list[Violation]:
+def _check_uniqueness(c: Constraint, ctx: EvalContext, rules: PeopleRules) -> list[Violation]:
     return [
         _violation(c, f"{pid} が {ctx.slots[sid].time} に複数のタスクに入っている: "
                       f"{', '.join(sorted(task_ids))}",
@@ -62,7 +65,7 @@ def _check_uniqueness(c: Constraint, ctx: EvalContext) -> list[Violation]:
     ]
 
 
-def _check_availability(c: Constraint, ctx: EvalContext) -> list[Violation]:
+def _check_availability(c: Constraint, ctx: EvalContext, rules: PeopleRules) -> list[Violation]:
     return [
         _violation(c, f"{pid} は {ctx.slots[sid].time} に不在の申告がある"
                       f"(理由: {ctx.unavailable[pid, sid]})",
@@ -71,7 +74,7 @@ def _check_availability(c: Constraint, ctx: EvalContext) -> list[Violation]:
     ]
 
 
-def _check_staff(c: Constraint, ctx: EvalContext) -> list[Violation]:
+def _check_staff(c: Constraint, ctx: EvalContext, rules: PeopleRules) -> list[Violation]:
     task, n = ctx.tasks[c.params["task_id"]], c.params["n"]
     is_min = c.type == "staff_min"
     out = []
@@ -85,13 +88,14 @@ def _check_staff(c: Constraint, ctx: EvalContext) -> list[Violation]:
     return out
 
 
-def _check_level_fit(c: Constraint, ctx: EvalContext) -> list[Violation]:
+def _check_level_fit(c: Constraint, ctx: EvalContext, rules: PeopleRules) -> list[Violation]:
     task, owner = ctx.tasks[c.params["task_id"]], c.params["owner_bureau"]
     out = []
     for sid in ctx.slots:
         members = sorted(ctx.members.get((task.task_id, sid), ()))
         others = [pid for pid in members if not belongs(ctx.people[pid].bureau, owner)]
         if c.params["level"] == 3:
+            others = [pid for pid in others if (task.task_id, pid) not in rules.invited]
             out += [_violation(
                 c, f"{ctx.where(task, sid)} は{owner}だけが担当できるが、"
                    f"{ctx.people[pid].bureau}の {pid} が入っている",
@@ -103,7 +107,7 @@ def _check_level_fit(c: Constraint, ctx: EvalContext) -> list[Violation]:
     return out
 
 
-def _check_meal(c: Constraint, ctx: EvalContext) -> list[Violation]:
+def _check_meal(c: Constraint, ctx: EvalContext, rules: PeopleRules) -> list[Violation]:
     """時間帯に n コマ続けて出られない人と、その前に帰るか、後から来る人は対象外。
 
     時間帯の外で食べた場合も、食事はあったとみなす。
@@ -128,18 +132,44 @@ def _check_meal(c: Constraint, ctx: EvalContext) -> list[Violation]:
     return out
 
 
-CHECKERS: dict[str, Callable[[Constraint, EvalContext], list[Violation]]] = {
+def _check_person(c: Constraint, ctx: EvalContext, rules: PeopleRules) -> list[Violation]:
+    out = []
+    for a in rules.always:
+        if a.rule is c and len(gone := missing_slots(a, ctx)) > a.leave:
+            out.append(_violation(
+                c, f"{a.pid} が {ctx.tasks[a.task_id].name}({a.task_id})にいない時間が{len(gone) * 15}分ある"
+                   + (f"(離れてよいのは{a.leave * 15}分まで)" if a.leave else ""),
+                cells=[(a.pid, s) for s in gone], task_id=a.task_id))
+    for r in rules.any_of:
+        if r.rule is c:
+            out += [_violation(c, f"{ctx.where(ctx.tasks[r.task_id], s)} に、{'・'.join(r.people)} が1人もいない",
+                               task_id=r.task_id, slot_id=s) for s in empty_slots(r, ctx)]
+    for (pid, sid), bans in rules.banned.items():
+        for tid, rule in bans:
+            job = ctx.job(pid, sid)
+            if rule is c and job and (tid is None or tid in ctx.tasks_by_cell[pid, sid]):
+                where = ctx.where(ctx.tasks[tid], sid) if tid else f"{ctx.slots[sid].time} の仕事"
+                out.append(_violation(c, f"{pid} を入れない決まりの {where} に入っている",
+                                      cells=[(pid, sid)], task_id=tid or job, slot_id=sid))
+    return out
+
+
+CHECKERS: dict[str, Callable[[Constraint, EvalContext, PeopleRules], list[Violation]]] = {
     "uniqueness": _check_uniqueness,
     "availability": _check_availability,
     "staff_min": _check_staff,
     "staff_max": _check_staff,
     "level_fit": _check_level_fit,
     "meal": _check_meal,
+    "person": _check_person,
 }
 
 
 def build_hard_constraints(schema: IntermediateSchema) -> list[Constraint]:
-    """タスクマスタから H1–H5・H8 の CONSTRAINT を作る。両方式の採点に同じものを使う。"""
+    """タスクマスタから H1–H5・H8 の CONSTRAINT を作り、中間スキーマに入れてある決まり(H9)を足す。
+
+    両方式の採点に同じものを使う。H9 には「できれば」(soft)のものも含む。
+    """
     def hard(cid: str, type_: str, **params) -> Constraint:
         return Constraint(constraint_id=cid, type=type_, hardness=Hardness.hard, params=params)
 
@@ -161,7 +191,7 @@ def build_hard_constraints(schema: IntermediateSchema) -> list[Constraint]:
         if t.level in (2, 3) and t.owner_bureau and not t.is_cross_bureau:
             out.append(hard(f"H5:{t.task_id}", "level_fit", task_id=t.task_id,
                             level=t.level, owner_bureau=t.owner_bureau))
-    return out
+    return out + schema.constraints
 
 
 def run_hard_checks(schema: IntermediateSchema, assignments: Iterable[Assignment],
@@ -169,14 +199,19 @@ def run_hard_checks(schema: IntermediateSchema, assignments: Iterable[Assignment
     """assignments を採点する。schema.assignments(参照シフト)は使わない。"""
     if constraints is None:
         constraints = build_hard_constraints(schema)
+    constraints = list(constraints)
     ctx = EvalContext(schema, assignments)
+    rules = PeopleRules.of(ctx, constraints)
     violations: list[Violation] = []
+    unmet: list[Violation] = []
     for c in constraints:
+        if c.type == "person" and c.hardness == Hardness.soft:
+            unmet += _check_person(c, ctx, rules)
         if c.hardness != Hardness.hard or c.type in NOT_EVALUATED:
             continue
         if c.type not in CHECKERS:
             raise ValueError(f"hard のチェッカがない type: {c.type}({c.constraint_id})")
-        violations += CHECKERS[c.type](c, ctx)
+        violations += CHECKERS[c.type](c, ctx, rules)
 
     outside = out_of_scope = 0
     for tid in {tid for tid, _ in ctx.members}:
@@ -191,6 +226,7 @@ def run_hard_checks(schema: IntermediateSchema, assignments: Iterable[Assignment
     found = Counter(v.type for v in violations)
     return HardCheckResult(
         violations=violations,
+        unmet_wishes=unmet,
         counts={type_: found[type_] for type_ in CHECKERS},
         not_evaluated=NOT_EVALUATED,
         assigned_outside_window=outside,

@@ -70,6 +70,7 @@ def format_report(r: EvalReport) -> str:
         *(f"  {t:13}未評価  {reason}" for t, reason in hard.not_evaluated.items()),
         f"  参考: 稼働時間外の割り当て {hard.assigned_outside_window}、"
         f"対象外タスクの割り当て {hard.assigned_out_of_scope}",
+        *([f"  参考: 守れていない「できれば」の決まり {len(hard.unmet_wishes)}"] if hard.unmet_wishes else []),
         "",
         f"softスコア: {score} / 100(設定 {soft.config_hash})",
         *(f"  {i.constraint_id} {i.type:15}{i.points:5.1f} /{i.weight:3g}"

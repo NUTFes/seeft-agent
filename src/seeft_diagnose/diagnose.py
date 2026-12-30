@@ -7,6 +7,7 @@
 種類
 - contradiction 矛盾:   誰がどう組んでも最低人数を満たせない。計算で証明できる
 - missing       記入漏れ: 判定に必要な値がない、または値どうしが食い違う
+- people        人の決まり: 特定の人を入れる・入れない決まりが、不在や別の決まりとぶつかる
 - tight         余裕なし: 満たせるが、ほぼ全員が働き続けるので休憩を取れない
 - past_gap      実績との差: 過去の実際の配置が最低人数を大きく下回る(--past のときだけ)
 
@@ -19,14 +20,16 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from collections import defaultdict
+from collections import Counter, defaultdict
+from collections.abc import Iterable
 from pathlib import Path
 from statistics import median
 
 from pydantic import BaseModel, Field
 
 from seeft_eval.context import EvalContext
-from seeft_normalize.schema import IntermediateSchema, Task
+from seeft_eval.people_rules import PeopleRules
+from seeft_normalize.schema import IntermediateSchema, Task, belongs
 from seeft_normalize.slots import N_SLOTS, _index_to_time
 
 from .capacity import ALL, Capacity, ranges
@@ -36,7 +39,7 @@ TIGHT_RATIO = 0.9   # 出勤可能な人の9割以上が必要なら「余裕な
 TIGHT_SLOTS = 8     # それが2時間以上続くとき
 MEAL_WINDOW = 12    # 食事の時間帯が3時間を超えたら、書き間違いを疑う
 PAST_RATIO = 0.7    # 過去の配置の中央値が、最低人数の7割以下なら聞く
-KINDS = {"contradiction": "矛盾", "missing": "記入漏れ", "tight": "余裕なし",
+KINDS = {"contradiction": "矛盾", "missing": "記入漏れ", "people": "人の決まり", "tight": "余裕なし",
          "past_gap": "実績との差"}
 
 
@@ -243,6 +246,47 @@ def _missing(schema: IntermediateSchema, cap: Capacity) -> list[Finding]:
     return out
 
 
+def _people(schema: IntermediateSchema) -> list[Finding]:
+    """特定の人を入れる・入れない決まりのうち、そのままでは守れないものと、例外として扱うもの。"""
+    ctx = EvalContext(schema, [])
+    rules, index = PeopleRules.of(ctx, schema.constraints), {s: i for i, s in enumerate(ctx.slots)}
+    who = lambda pid: f"{ctx.people[pid].name}({ctx.people[pid].bureau})"
+    facts: dict[str, list[str]] = defaultdict(list)
+
+    def when(slots: Iterable[str]) -> str:
+        at = {index[s] for s in slots}
+        return "、".join(_span(r) for r in ranges([i in at for i in range(len(index))]))
+
+    for n, a in enumerate(rules.always):
+        if a.absent:
+            facts[a.task_id].append(f"{who(a.pid)}を入れる決まりだが、{when(a.absent)}は不在"
+                                    + ("" if a.slots else "で、一度も入れない"))
+        if banned := [s for s in a.slots if not rules.may_join(a.pid, s, a.task_id)]:
+            facts[a.task_id].append(f"{who(a.pid)}を入れる決まりと、入れない決まりの両方がある({when(banned)})")
+        for b in rules.always[n + 1:]:
+            both = set(a.slots) & set(b.slots) if a.pid == b.pid and a.task_id != b.task_id else set()
+            if len(both) > a.leave + b.leave:
+                for x, y in ((a, b), (b, a)):
+                    facts[x.task_id].append(f"{who(a.pid)}は、{when(both)}に「{ctx.tasks[y.task_id].name}」にも入る決まりがある")
+    for r in rules.any_of:
+        if r.absent:
+            facts[r.task_id].append(f"{'・'.join(map(who, r.people))}のだれかを入れる決まりだが、{when(r.absent)}は全員不在")
+    named = Counter((a.task_id, s) for a in rules.always if not a.leave for s in a.slots)
+    for tid in sorted({t for t, _ in named}):
+        most, n = ctx.tasks[tid].max_staff, max(k for (t, _), k in named.items() if t == tid)
+        if most is not None and n > most:
+            facts[tid].append(f"最大{most}名に対し、入れる決まりの人が{n}名いる")
+    for tid, pid in sorted(rules.invited):
+        t = ctx.tasks[tid]
+        if t.level == 3 and t.owner_bureau and not t.is_cross_bureau and not belongs(ctx.people[pid].bureau, t.owner_bureau):
+            facts[tid].append(f"{t.owner_bureau}の人だけの業務だが、{who(pid)}が指名されている。例外として入れる")
+    answers = last_answers(schema)
+    return [Finding(kind="people", ask=ctx.tasks[tid].owner_bureau or ALL, title=_label(ctx.tasks[tid]),
+                    facts=list(dict.fromkeys(xs)), task_ids=[tid], size=len(xs),
+                    question="このままでよければ「今のままでよい」と答えてください。違えば、誰をいつ入れるかをメモに書いてください。")
+            for tid, xs in facts.items() if answers.get(tid) != {}]
+
+
 def _tight(cap: Capacity) -> list[Finding]:
     out = []
     for group, have in cap.have.items():
@@ -290,7 +334,7 @@ def _past_gaps(schema: IntermediateSchema, cap: Capacity) -> list[Finding]:
 def diagnose(schema: IntermediateSchema, use_past: bool = False) -> list[Finding]:
     """use_past=False なら、schema.assignments(過去のシフト)は見ない。"""
     cap = Capacity.of(schema)
-    found = _contradictions(cap) + _missing(schema, cap) + _tight(cap)
+    found = _contradictions(cap) + _missing(schema, cap) + _people(schema) + _tight(cap)
     if use_past:
         found += _past_gaps(schema, cap)
     order = list(KINDS)
@@ -303,7 +347,7 @@ def to_markdown(findings: list[Finding]) -> str:
     lines = ["# ルールの確認票", "",
              " / ".join(f"{KINDS[k]} {n}件" for k, n in count.items() if n) or "問題は見つからなかった"]
     if not count["contradiction"]:
-        lines += ["", "食事の時間を考えなければ、最低人数は、出勤できる人数の範囲ですべて満たせる。"]
+        lines += ["", "食事の時間と特定の人の決まりを考えなければ、最低人数は、出勤できる人数の範囲ですべて満たせる。"]
     by_ask = defaultdict(list)
     for f in findings:
         by_ask[f.ask].append(f)

@@ -10,10 +10,11 @@
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from seeft_eval.context import EvalContext
-from seeft_normalize.schema import IntermediateSchema, Task, split_bureaus
+from seeft_eval.people_rules import PeopleRules
+from seeft_normalize.schema import IntermediateSchema, Task, belongs, split_bureaus
 
 ALL = "全体"
 
@@ -31,6 +32,7 @@ class Capacity:
     active: dict[str, set[int]]        # task_id → 稼働コマの番号
     tasks: dict[str, Task]
     have: dict[str, list[int]]         # 局(または全体) → コマごとの出勤可能人数
+    guests: Counter[str] = field(default_factory=Counter)  # task_id → 指名された、担当局でない人の数
 
     @classmethod
     def of(cls, schema: IntermediateSchema) -> Capacity:
@@ -49,13 +51,18 @@ class Capacity:
         have = {b: [present[b, i] for i in range(len(slots))] for b in bureaus}
         have[ALL] = [everyone[i] for i in range(len(slots))]
         return cls(slots, {tid: {index[s] for s in ctx.active_slots(t)}
-                           for tid, t in tasks.items()}, tasks, have)
+                           for tid, t in tasks.items()}, tasks, have,
+                   Counter(tid for tid, pid in PeopleRules.of(ctx, schema.constraints).invited
+                           if not belongs(ctx.people[pid].bureau, tasks[tid].owner_bureau)))
 
     def demand(self, group: str, t: Task) -> int:
         """group の人数のうち、業務 t が必ず使う人数。"""
         if group == ALL:
             return t.min_staff or 0
-        return only_owner(t) if t.owner_bureau == group else 0
+        if t.owner_bureau != group:
+            return 0
+        # 指名された他局の人は、担当局だけの業務にも入れる
+        return max(0, only_owner(t) - (self.guests[t.task_id] if t.level == 3 else 0))
 
     def need(self, group: str) -> list[int]:
         return [sum(self.demand(group, t) for tid, t in self.tasks.items() if i in self.active[tid])

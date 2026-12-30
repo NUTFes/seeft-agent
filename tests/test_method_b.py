@@ -148,7 +148,7 @@ def test_44th_day1_minimum_shortage(schema):
     r = evaluate(schema, shift)
     assert plan.shortages == plan.shortage_bound == 54
     assert Counter(r.hard.counts) == {"uniqueness": 0, "availability": 0, "staff_min": 54,
-                                      "staff_max": 0, "level_fit": 0, "meal": 0}
+                                      "staff_max": 0, "level_fit": 0, "meal": 0, "person": 0}
     assert r.hard.assigned_outside_window == r.hard.assigned_out_of_scope == 0
 
 

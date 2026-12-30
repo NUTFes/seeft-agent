@@ -16,7 +16,7 @@ def test_reference_hard_baseline(schema):
     r = run_hard_checks(schema, schema.assignments)
     assert r.counts == {
         "uniqueness": 0, "availability": 102,
-        "staff_min": 954, "staff_max": 185, "level_fit": 60, "meal": 81}
+        "staff_min": 954, "staff_max": 185, "level_fit": 60, "meal": 81, "person": 0}
     assert r.total == 1382
     assert (r.assigned_outside_window, r.assigned_out_of_scope) == (896, 117)
 

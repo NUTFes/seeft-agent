@@ -1,8 +1,9 @@
 """CONSTRAINT の宣言を CP-SAT のモデルに変換し、コマごとの配置人数を決める。
 
-変数は count[タスク, コマ, 局] = その局から出す人数。今の type はどれも人数と局だけで
+変数は count[タスク, コマ, 局] = その局から出す人数。person のほかの type は人数と局だけで
 決まるので、同じ局の人を区別しない。区別すると変数が約100倍になり、最適性を証明できない。
 誰を入れるかは roster.py で決める。
+person の決まりがある人だけは、1人ずつ区別する(people.py)。
 
 コマをまたぐ制約は食事だけなので、食事の時間帯は1つに、ほかはコマごとに別のモデルにして解く。
 速いうえ、1スレッドで解けるので、同じ入力なら必ず同じ結果になる
@@ -15,6 +16,8 @@
 2. 1 の件数を増やさずに、足りない人数の合計を最小にする
    (1 だけだと、大人数の業務を0人にして他を満たす解が選ばれやすい)
 3. 1 と 2 を保ったまま、soft の点を最大にする
+person の決まりがあれば、1 の前に、守れない数を最小にする。名前を挙げた頼みなので、人数より優先する。
+「できれば」のものは、2 の後に最小にする。
 
 在席一意性(H1)と不在尊重(H2)は、宣言がなくても常に守る。
 
@@ -35,6 +38,7 @@ from seeft_eval.context import EvalContext
 from seeft_normalize.schema import Constraint, IntermediateSchema, belongs
 
 from .declarations import ROSTER_PARAMS, staffed_tasks
+from .people import Placement, place
 
 SCALE = 1000  # soft の点を整数にする倍率
 _Row = dict[str, cp_model.IntVar]  # 局 → 人数
@@ -48,6 +52,7 @@ class HeadcountPlan:
     short: dict[str, int] = field(default_factory=dict)  # コマ → 最低人数を割ったタスクの数
     shortages: int = 0        # その合計
     shortage_bound: int = 0   # これより少なくはできないと証明できた数
+    labels: dict[tuple[str, str], str] = field(default_factory=dict)  # 区別した人の札(people.py)
     soft_optimal: bool = True  # 人数の点が最大だと証明できたか
     seconds: float = 0
 
@@ -63,16 +68,23 @@ class _Model:
     missing: list[cp_model.IntVar] = field(default_factory=list)  # 最低人数に足りない人数
     rewards: list = field(default_factory=list)  # soft の点(SCALE 倍の整数)
     has_target: set[str] = field(default_factory=set)  # 適性人数が宣言されたタスク
+    apart: set[str] = field(default_factory=set)  # 区別した人の札
+    unmet: list = field(default_factory=list)   # 守れない person の決まり
+    wishes: list = field(default_factory=list)  # そのうち「できれば」のもの
 
     @classmethod
     def create(cls, sid: str, tasks: list[str], capacity: Counter[str], cp: cp_model.CpModel,
-               eating: dict[str, list]) -> _Model:
-        """eating は、局 → そのコマに食事中の人数を表す変数(足し合わせる)。"""
-        m = cls(sid, sum(capacity.values()), cp)
+               eating: dict[str, list], allowed: dict[tuple[str, str], set[str]]) -> _Model:
+        """eating は、局 → そのコマに食事中の人数を表す変数(足し合わせる)。
+
+        allowed は、区別した人(局の代わりの札)が入れる業務。ないものは、どの業務にも入れる。
+        """
+        m = cls(sid, sum(capacity.values()), cp, apart={b for b in capacity if (b, sid) in allowed})
         for tid in tasks:
-            m.counts[tid] = {b: m.cp.new_int_var(0, n, "") for b, n in sorted(capacity.items())}
+            m.counts[tid] = {b: m.cp.new_int_var(0, n, "") for b, n in sorted(capacity.items())
+                             if tid in allowed.get((b, sid), (tid,))}
         for b, n in capacity.items():
-            m.cp.add(sum(row[b] for row in m.counts.values()) + sum(eating.get(b, [])) <= n)
+            m.cp.add(sum(row[b] for row in m.counts.values() if b in row) + sum(eating.get(b, [])) <= n)
         return m
 
 
@@ -109,8 +121,8 @@ def _staff_opt(c: Constraint, m: _Model, row: _Row) -> None:
 def _level_fit(c: Constraint, m: _Model, row: _Row) -> None:
     owner = c.params["owner_bureau"]
     others = sum(x for b, x in row.items() if not belongs(b, owner))
-    if c.params["level"] == 3:
-        m.cp.add(others == 0)
+    if c.params["level"] == 3:  # 区別した人は、入れる業務だけに絞ってある。指名された他局の人は入れる
+        m.cp.add(sum(x for b, x in row.items() if not belongs(b, owner) and b not in m.apart) == 0)
     else:  # L2: 担当局の人がいなければ、ほかの局の人も置かない
         attended = m.cp.new_bool_var("")
         m.cp.add(sum(x for b, x in row.items() if belongs(b, owner)) >= attended)
@@ -126,7 +138,28 @@ COMPILERS: dict[str, Callable[[Constraint, _Model, _Row], None]] = {
 }
 # 宣言がなくても常に守るので、モデルに加える処理がない type
 ALWAYS_ON = {"uniqueness", "availability"}
-CROSS_SLOT = {"meal"}  # コマをまたぐので、plan_headcount で直接扱う type
+CROSS_SLOT = {"meal", "person"}  # コマをまたぐか、人を区別するので、plan_headcount で直接扱う type
+
+
+def _people(m: _Model, people: Placement, ctx: EvalContext, capacity: Counter[str],
+            eating: dict[str, list]) -> None:
+    """person の決まりのうち、このコマで守れないものを表す変数を加える。"""
+    def want(tid: str, pids: list[str], soft: bool) -> None:
+        labels = [b for p in pids if (b := people.label(ctx, p, m.slot_id)) in capacity]
+        if not labels:
+            return
+        there = sum(row[b] for b in labels if b in (row := m.counts.get(tid, {})))
+        # 1人しかいなければ、その人が食事中でもよい
+        meal = sum(eating.get(labels[0], [])) if len(labels) == 1 else 0
+        lost = m.cp.new_bool_var("")
+        m.cp.add(there + meal + lost >= 1)
+        (m.wishes if soft else m.unmet).append(lost)
+
+    for (pid, sid), (tid, soft) in people.fixed.items():
+        if sid == m.slot_id:
+            want(tid, [pid], soft)
+    for r in people.any_of.get(m.slot_id, ()):
+        want(r.task_id, list(r.people), r.rule.hardness != "hard")
 
 
 def _solve(cp: cp_model.CpModel, models: list[_Model], extra: list[cp_model.IntVar],
@@ -157,6 +190,10 @@ def _solve(cp: cp_model.CpModel, models: list[_Model], extra: list[cp_model.IntV
                                f"({solver.status_name(status)})")
         return status
 
+    if unmet := [x for m in models for x in m.unmet]:
+        cp.minimize(sum(unmet))
+        if run() != cp_model.UNKNOWN:
+            cp.add(sum(unmet) <= sum(solver.value(x) for x in unmet))
     shortages = [x for m in models for x in m.shortages]
     cp.minimize(sum(shortages))
     run()
@@ -171,6 +208,11 @@ def _solve(cp: cp_model.CpModel, models: list[_Model], extra: list[cp_model.IntV
         cp.add(sum(missing) <= sum(solver.value(x) for x in missing))
         for m in models:
             plan.short[m.slot_id] = sum(solver.boolean_value(x) for x in m.shortages)
+
+    if wishes := [x for m in models for x in m.wishes]:
+        cp.minimize(sum(wishes))
+        if run() != cp_model.UNKNOWN:
+            cp.add(sum(wishes) <= sum(solver.value(x) for x in wishes))
 
     # 適性人数の宣言がないタスクには、必要以上に人を置かない
     extra_staff = sum(x for m in models for tid, row in m.counts.items()
@@ -201,18 +243,20 @@ def plan_headcount(schema: IntermediateSchema, constraints: Iterable[Constraint]
     for c in constraints:
         if c.type == "meal":
             meals.append((ctx.active_slots(ctx.tasks[c.params["task_id"]]), c.params))
-        elif c.type not in ALWAYS_ON | ROSTER_PARAMS.keys():
+        elif c.type not in ALWAYS_ON | CROSS_SLOT | ROSTER_PARAMS.keys():
             by_task[c.params["task_id"]].append(c)
     # 食事は宣言があるときだけ、別に扱う
     active = {t.task_id: set(ctx.active_slots(t)) for t in staffed_tasks(ctx, constraints)}
-    plan = HeadcountPlan()
+    people = place(ctx, constraints, active)
+    plan = HeadcountPlan(labels=people.labels)
     bounds: list[tuple[set[str], int]] = []  # (コマ, 不足の下限)
 
     def model(sid: str, cp: cp_model.CpModel, eating: dict[str, list] | None = None) -> _Model:
-        capacity = Counter(p.bureau for p in schema.people if (p.person_id, sid)
+        capacity = Counter(people.label(ctx, p.person_id, sid) for p in schema.people if (p.person_id, sid)
                            not in ctx.unavailable and (p.person_id, sid) not in plan.meals)
         m = _Model.create(sid, [tid for tid, slots in active.items() if sid in slots],
-                          capacity, cp, eating or {})
+                          capacity, cp, eating or {}, people.allowed)
+        _people(m, people, ctx, capacity, eating or {})
         for tid, row in m.counts.items():
             for c in by_task[tid]:
                 COMPILERS[c.type](c, m, row)
@@ -222,20 +266,20 @@ def plan_headcount(schema: IntermediateSchema, constraints: Iterable[Constraint]
     for window, params in sorted(meals, key=lambda x: x[0]):
         n, cp = params["slots"], cp_model.CpModel()
         # 同じ局で、食べ始められる時刻が同じ人は区別しない
-        groups: dict[tuple[str, tuple[int, ...]], list[str]] = defaultdict(list)
-        for pid, p in sorted(ctx.people.items()):
+        groups: dict[tuple[tuple[str, ...], tuple[int, ...]], list[str]] = defaultdict(list)
+        for pid in sorted(ctx.people):
             free = [(pid, s) not in ctx.unavailable and (pid, s) not in plan.meals for s in window]
             starts = tuple(i for i in range(len(window) - n + 1) if all(free[i:i + n]))
             if starts:
-                groups[p.bureau, starts].append(pid)
+                groups[tuple(people.label(ctx, pid, s) for s in window), starts].append(pid)
         begin = {}  # (グループ, 開始) → 人数
         eating: list[dict[str, list]] = [defaultdict(list) for _ in window]
         for key, pids in groups.items():
-            bureau, starts = key
+            bureaus, starts = key  # 局は、コマによって札に変わることがある
             for i in starts:
                 begin[key, i] = cp.new_int_var(0, len(pids), "")
                 for k in range(i, i + n):
-                    eating[k][bureau].append(begin[key, i])
+                    eating[k][bureaus[k]].append(begin[key, i])
             cp.add(sum(begin[key, i] for i in starts) == len(pids))
         if not begin:
             continue
