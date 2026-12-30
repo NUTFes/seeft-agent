@@ -1,0 +1,52 @@
+# 練習用の例文。プロンプトに載せる例や、直すときの手がかりに使ってよい。
+# task は、その文が備考に書かれていた業務。なければ全体のルール。
+# rules・cannot・ask がすべてないものは「割り当てのルールではない」が正しい答え。
+# also は、同じく正しいとみなす別の答え。
+
+# ---- 人数
+- {id: d01, kind: 人数, task: T01, text: 最低5人は必要, rules: [{type: staff, task_id: T01, bound: min, n: 5}]}
+- {id: d02, kind: 人数, task: T18, text: 多くても5人まで, rules: [{type: staff, task_id: T18, bound: max, n: 5}]}
+- {id: d03, kind: 人数, task: T09, text: できれば11人ほしいです, rules: [{type: staff, task_id: T09, bound: opt, n: 11}]}
+- {id: d04, kind: 人数, task: T12, text: 6人でお願いします, rules: [{type: staff, task_id: T12, bound: stated, n: 6}]}
+- {id: d05, kind: 人数, text: 受付は最低4人、駐車場整理は最低5人置いてください,
+   rules: [{type: staff, task_id: T01, bound: min, n: 4}, {type: staff, task_id: T03, bound: min, n: 5}]}
+- {id: d06, kind: 人数, task: T14, text: いっぱいほしい, ask: true, note: 何人か分からない}
+# ---- 時間帯
+- {id: d07, kind: 時間帯, task: T03, text: "ピークの11:00-13:00だけ10人", rules: [{type: staff, task_id: T03, bound: stated, n: 10, start: "11:00", end: "13:00"}]}
+- {id: d08, kind: 時間帯, task: T01, text: 15時以降は3人以上いればよい, rules: [{type: staff, task_id: T01, bound: min, n: 3, start: "15:00"}]}
+- {id: d09, kind: 時間帯, task: T18, text: 混む時間だけ人数を増やしてほしい, ask: true, note: 時間も人数も分からない}
+# ---- 局
+- {id: d10, kind: 局, task: T06, text: "他局員：4人", rules: [{type: member, task_id: T06, who: ["bureau:他局"], bound: stated, n: 4}], note: 上限か下限か書かれていないので、推測しない}
+- {id: d11, kind: 局, task: T12, text: 制作局だけでやります, rules: [{type: member, task_id: T12, who: ["bureau:制作局"], bound: all}]}
+- {id: d12, kind: 局, task: T04, text: 担当局員が必ず1人はついていること, rules: [{type: member, task_id: T04, who: ["bureau:渉外局"], bound: min, n: 1}]}
+- {id: d13, kind: 局, task: T09, text: 情報局員3名, rules: [{type: member, task_id: T09, who: ["bureau:情報局"], bound: stated, n: 3}]}
+- {id: d14, kind: 局, task: T15, text: 情報局員数名, ask: true, note: 数名が何人か分からない}
+# ---- 部門・資格・学年・役職
+- {id: d15, kind: 属性, task: T07, text: 部門員のみ, rules: [{type: member, task_id: T07, who: ["dept:お化け屋敷部門"], bound: all}], note: 業務名から、どの部門か分かる}
+- {id: d16, kind: 属性, task: T13, text: 車必須, rules: [{type: member, task_id: T13, who: [car], bound: min, n: 1}], note: 全員ではなく、1人いればよいと読む}
+- {id: d17, kind: 属性, task: T14, text: 検便者のみ, rules: [{type: member, task_id: T14, who: [health_check], bound: all}]}
+- {id: d18, kind: 属性, task: T14, text: 福利厚生部門員ほしい, rules: [{type: member, task_id: T14, who: ["dept:福利厚生部門"], bound: min, n: 1, strength: soft}]}
+- {id: d19, kind: 属性, task: T17, text: 局長・部門長のみ, rules: [{type: member, task_id: T17, who: ["role:局長", "role:部門長"], bound: all}]}
+- {id: d20, kind: 属性, task: T10, text: 音響が分かる人を1人は入れる, cannot: true, note: 名簿に、音響が分かるかどうかの欄がない}
+# ---- 特定の人
+- {id: d21, kind: 人, task: T17, text: 〔P07〕, rules: [{type: person, task_id: T17, people: [P07], bound: all}], note: 名前だけなら、その人を入れると読む}
+- {id: d22, kind: 人, task: T12, text: 〔P11〕+新入生1人,
+   rules: [{type: person, task_id: T12, people: [P11], bound: all}, {type: member, task_id: T12, who: [rookie], bound: stated, n: 1}]}
+- {id: d23, kind: 人, task: T02, text: 〔P01〕か〔P02〕のどちらかは必ずいるように, rules: [{type: person, task_id: T02, people: [P01, P02], bound: any}]}
+- {id: d24, kind: 人, task: T10, text: 可能なら〔P05〕を配置, rules: [{type: person, task_id: T10, people: [P05], bound: all, strength: soft}]}
+- {id: d25, kind: 人, task: T02, text: やまさん、よろしく, ask: true, note: あだ名が誰のことか分からない}
+# ---- 全体
+- {id: d26, kind: 全体, text: 休憩は1人1時間を2回とる, rules: [{type: break, minutes: 60, times: 2}]}
+- {id: d27, kind: 全体, text: 4時間を超えて続けて働かせないこと, rules: [{type: continuous, max_minutes: 240}]}
+- {id: d28, kind: 全体, text: 昼の食事は1人45分とってください, rules: [{type: meal, task_id: T19, minutes: 45}]}
+- {id: d29, kind: 全体, text: 新入生は続けて2時間まで, cannot: true, note: 続けて働く時間は、全員に同じ上限しか書けない}
+# ---- 表せない
+- {id: d30, kind: 表せない, task: T11, text: 30分おきとかに交代していいと思う, cannot: true, note: 業務ごとの交代の間隔は書けない}
+- {id: d31, kind: 表せない, task: T12, text: これを終わらせてから他のシフトに移りたい, cannot: true}
+- {id: d32, kind: 表せない, task: T06, text: 最低7人、うち2人は去年の経験者, rules: [{type: staff, task_id: T06, bound: min, n: 7}], cannot: true}
+# ---- ルールではない
+- {id: d33, kind: ルールでない, task: T08, text: マニュアルに出演者記載}
+- {id: d34, kind: ルールでない, task: T13, text: 変更の可能性あり}
+- {id: d35, kind: ルールでない, task: T15, text: 自分のスマホで撮ってもOK}
+# ---- 矛盾・あいまい
+- {id: d36, kind: あいまい, task: T05, text: 他局は入れない。他局2人, ask: true, note: 1つの文の中で食い違っている}

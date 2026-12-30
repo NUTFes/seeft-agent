@@ -175,6 +175,24 @@ uv run python -m seeft_repair.run out/intermediate_44th_1日目_晴れ.json out/
 - 固定したセルは `--save-shift` のファイルに残ります。もう一度直すときに2つ目の引数として渡すと、前に直したところも動きません。
 - 2つ目の引数には、直す前のシフトを渡します。`seeft_export.review` の `--save-shift` で保存した直したあとのシフトを渡すと、そこまでの手直しで起きた問題は「前からあった」とみなされ、直りません。
 
+## ルールの読み取り（準備中）
+
+備考などに日本語で書かれたルールを、LLM で条件に変えるための土台です。LLM はまだ使っていません。
+例文と正しい答えの組と、読み取りの採点があります。例文はすべて架空です。
+
+```bash
+# 例文と正しい答えの一覧を書き出す
+uv run python -m seeft_rules.score --list out/ルールの例文.md
+# LLM を使わず、語の決まりだけで読む（比べる相手）
+uv run python -m seeft_rules.baseline out/答え.json
+# 採点する。答えを2つ以上渡すと、答えの揺れも見る
+uv run python -m seeft_rules.score out/答え.json --show
+```
+
+- 例文は `src/seeft_rules/examples/` にあります。`dev.yaml` は練習用、`test.yaml` は実力を測る本番用です。本番用は、プロンプトに載せたり、直す手がかりにしたりしません。
+- 答えの形式は `src/seeft_rules/reading.py` にあります。人数や人の条件のほか、「形式で表せない」「委員に聞く」「割り当てのルールではない」も答えです。
+- 違う条件を作る間違いと、黙って読み落とす間違いは「危ない間違い」として、正解率とは別に数えます。
+
 ## データの扱い
 
 データと出力は実名を含むため、git の管理外（`docs/`、`out/`、`*.local.json`）に置きます。
