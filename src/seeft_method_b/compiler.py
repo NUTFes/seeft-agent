@@ -58,10 +58,15 @@ class HeadcountPlan:
     short: dict[str, int] = field(default_factory=dict)  # コマ → 最低人数を割ったタスクの数
     shortages: int = 0        # その合計
     shortage_bound: int = 0   # 不足を1つの業務に集めない限り、これより少なくはできないと証明できた数
-    fewest: int = 0           # 不足を1つの業務に集めてよければ、減らせる件数の下限
+    gathered: dict[str, int] = field(default_factory=dict)  # 不足を1つの業務に集めてよいときの short
     labels: dict[tuple[str, str], str] = field(default_factory=dict)  # 区別した人の札(people.py)
     soft_optimal: bool = True  # 人数の点が最大だと証明できたか
     seconds: float = 0
+
+    @property
+    def fewest(self) -> int:
+        """不足を1つの業務に集めてよければ、ここまで減らせる件数。"""
+        return sum(self.gathered.values())
 
 
 @dataclass
@@ -71,6 +76,7 @@ class _Model:
     size: int  # 出勤できる人数の合計
     cp: cp_model.CpModel
     counts: dict[str, dict[str, cp_model.IntVar]] = field(default_factory=dict)  # タスク → 局
+    needs: list[tuple[str, int]] = field(default_factory=list)  # (タスク, 最低人数)
     shortages: list[cp_model.IntVar] = field(default_factory=list)
     missing: list[cp_model.IntVar] = field(default_factory=list)  # 最低人数に足りない人数
     rough: list[list[tuple[int, cp_model.IntVar, cp_model.IntVar]]] = field(  # ROUGH の割合ごとの
@@ -100,6 +106,7 @@ class _Model:
 def _staff_min(c: Constraint, m: _Model, row: _Row) -> None:
     n = c.params["n"]
     if n > 0:
+        m.needs.append((c.params["task_id"], n))
         short = m.cp.new_bool_var("")
         missing = m.cp.new_int_var(0, n, "")
         # only_enforce_if より線形の式の方が、下限の証明がずっと速い
@@ -203,22 +210,25 @@ def _people(m: _Model, people: Placement, ctx: EvalContext, capacity: Counter[st
 def _solve(cp: cp_model.CpModel, models: list[_Model], extra: list[cp_model.IntVar],
            time_limit: float, seed: int, plan: HeadcountPlan) -> tuple[int, dict]:
     """1つの cp にまとめた数コマ分を解いて plan に加える。(不足の下限, extra の値) を返す。"""
-    solver = cp_model.CpSolver()
-    solver.parameters.num_workers = 1
-    solver.parameters.random_seed = seed
-    # 実時間ではなく計算量で打ち切る。混み具合で結果が変わらないようにするため
-    solver.parameters.max_deterministic_time = time_limit
-    # 既定の設定では、44th の2日目・準備日の一部のコマで下限を証明できなかった
-    solver.parameters.linearization_level = 2
-    solver.parameters.symmetry_level = 0
+    solver = best = None  # 最後に解いたものと、最後に解が見つかったもの
     variables = [x for m in models for row in m.counts.values() for x in row.values()] + extra
     values: dict[int, int] = {}
 
     def run() -> int:
-        """解いて、見つかった解を values に残す。時間切れなら前の段階の解を使い続ける。"""
+        """解いて、見つかった解を best と values に残す。時間切れなら前の段階の解を使い続ける。"""
+        nonlocal solver, best
+        solver = cp_model.CpSolver()
+        solver.parameters.num_workers = 1
+        solver.parameters.random_seed = seed
+        # 実時間ではなく計算量で打ち切る。混み具合で結果が変わらないようにするため
+        solver.parameters.max_deterministic_time = time_limit
+        # 既定の設定では、44th の2日目・準備日の一部のコマで下限を証明できなかった
+        solver.parameters.linearization_level = 2
+        solver.parameters.symmetry_level = 0
         status = solver.solve(cp)
         plan.seconds += solver.wall_time
         if status in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+            best = solver
             cp.clear_hints()
             for x in variables:
                 values[x.index] = solver.value(x)
@@ -228,50 +238,51 @@ def _solve(cp: cp_model.CpModel, models: list[_Model], extra: list[cp_model.IntV
                                f"({solver.status_name(status)})")
         return status
 
+    def keep(terms: list) -> None:
+        """これまでに見つけた解より、悪くしない。"""
+        cp.add(sum(terms) <= sum(best.value(x) for x in terms))
+
+    def count_short(into: dict[str, int]) -> None:
+        for m in models:
+            into[m.slot_id] = sum(sum(values[x.index] for x in m.counts[tid].values()) < n for tid, n in m.needs)
+
     if unmet := [x for m in models for x in m.unmet]:
         cp.minimize(sum(unmet))
-        if run() != cp_model.UNKNOWN:
-            cp.add(sum(unmet) <= sum(solver.value(x) for x in unmet))
+        run()
+        keep(unmet)
     shortages = [x for m in models for x in m.shortages]
     cp.minimize(sum(shortages))
     run()
     bound = ceil(solver.best_objective_bound - 1e-6)
-    plan.fewest += bound
+    count_short(plan.gathered)
     # 大きく足りない業務がなければ、解き直さなくてよい
-    if any(solver.value(lack) > spare for m in models for level in m.rough for spare, lack, _ in level):
+    if any(best.value(lack) > spare for m in models for level in m.rough for spare, lack, _ in level):
         for i in range(len(ROUGH)):
             far = [x for m in models for _, _, x in m.rough[i]]
             cp.minimize(sum(far))
-            if run() != cp_model.UNKNOWN:
-                cp.add(sum(far) <= sum(solver.value(x) for x in far))
+            run()
+            keep(far)
         cp.minimize(sum(shortages))
-        if run() != cp_model.UNKNOWN:
-            bound = max(bound, ceil(solver.best_objective_bound - 1e-6))
-    for m in models:
-        plan.short[m.slot_id] = sum(solver.boolean_value(x) for x in m.shortages)
-    cp.add(sum(shortages) <= sum(plan.short[m.slot_id] for m in models))
+        run()
+        bound = max(bound, ceil(solver.best_objective_bound - 1e-6))
+    keep(shortages)
 
     missing = [x for m in models for x in m.missing]
     cp.minimize(sum(missing))
-    if run() != cp_model.UNKNOWN:
-        cp.add(sum(missing) <= sum(solver.value(x) for x in missing))
-        for m in models:
-            plan.short[m.slot_id] = sum(solver.boolean_value(x) for x in m.shortages)
+    run()
+    keep(missing)
 
     if wishes := [x for m in models for x in m.wishes]:
         cp.minimize(sum(wishes))
-        if run() != cp_model.UNKNOWN:
-            cp.add(sum(wishes) <= sum(solver.value(x) for x in wishes))
+        run()
+        keep(wishes)
 
     # 適性人数の宣言がないタスクには、必要以上に人を置かない
     extra_staff = sum(x for m in models for tid, row in m.counts.items()
                       if tid not in m.has_target for x in row.values())
     cp.maximize(sum(x for m in models for x in m.rewards) - extra_staff)
-    status = run()
-    plan.soft_optimal &= status == cp_model.OPTIMAL
-    if status != cp_model.UNKNOWN:
-        for m in models:
-            plan.short[m.slot_id] = sum(solver.boolean_value(x) for x in m.shortages)
+    plan.soft_optimal &= run() == cp_model.OPTIMAL
+    count_short(plan.short)
     for m in models:
         for tid, row in m.counts.items():
             plan.counts[tid, m.slot_id] = {b: values[x.index] for b, x in row.items()

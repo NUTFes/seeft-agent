@@ -355,6 +355,13 @@ def test_meals_in_overlapping_windows_do_not_collide():
     assert plan.shortage_bound <= plan.shortages
 
 
+def test_shortages_in_overlapping_meal_windows_are_counted_once():
+    schema = make_schema(meal(), {**meal(), "task_id": "N", "name": "昼食"},
+                         dict(task_id="T", min_staff=2, end_time="07:00"))
+    plan = plan_headcount(schema, default_declarations(schema))
+    assert 0 < plan.fewest <= plan.shortages <= 4  # 4コマしかない
+
+
 @pytest.mark.parametrize("seed", range(2))
 def test_meals_survive_rearranging(seed):
     schema = generate(seed)

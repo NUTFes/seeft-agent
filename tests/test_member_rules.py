@@ -5,6 +5,7 @@ from itertools import product
 
 import pytest
 import yaml
+from ortools.sat.python import cp_model
 
 from seeft_diagnose.diagnose import diagnose
 from seeft_eval.context import EvalContext
@@ -12,6 +13,7 @@ from seeft_eval.hard_checks import run_hard_checks
 from seeft_eval.member_rules import matches
 from seeft_eval.report import evaluate
 from seeft_export.review import find_problems
+from seeft_method_b.compiler import plan_headcount
 from seeft_method_b.declarations import DeclarationError, parse_declarations
 from seeft_method_b.run import default_declarations, generate_shift
 from seeft_normalize.schema import Constraint, Person
@@ -186,6 +188,37 @@ def test_best_arrangement_is_found(seed):
                if (x := score([a for p, t in zip("ABCX", ts) if t for a in put(p, t, 0)])))
     shift, _ = generate_shift(s, steps=300)
     assert score([a for a in shift if a.task_id]) == best
+
+
+@pytest.mark.parametrize("nth", range(2, 9))
+def test_running_out_of_time_falls_back_to_the_last_solution(monkeypatch, nth):
+    """nth 回目の計算だけが時間切れになる。空の解を読むと、プロセスごと落ちることがあった。"""
+    calls = []
+
+    class Solver(cp_model.CpSolver):
+        def solve(self, model, *args):
+            calls.append(self)
+            if len(calls) == nth:
+                self.parameters.max_deterministic_time = 0
+            self.status = super().solve(model, *args)
+            assert (self.status == cp_model.UNKNOWN) == (len(calls) == nth)
+            return self.status
+
+        def value(self, x):
+            assert self.status != cp_model.UNKNOWN, "空の解を読んだ"
+            return super().value(x)
+
+        boolean_value = value
+
+    monkeypatch.setattr(cp_model, "CpSolver", Solver)
+    # 決まりも人数も守りきれず、「できれば」もある1コマ。どの段階の計算も行われる
+    s = with_rules(crew(DAY | dict(min_staff=5, max_staff=9, end_time="06:15"),
+                        DAY | dict(task_id="U", min_staff=4, end_time="06:15"), car="A"),
+                   member("a", "min", "car", 2), member("b", "min", "car", 1, task="U", hardness="soft"))
+    plan = plan_headcount(s, default_declarations(s))
+    assert len(calls) >= nth
+    placed = {t: sum(plan.counts[t, SLOTS[0]].values()) for t in "TU"}
+    assert plan.shortages == (placed["T"] < 5) + (placed["U"] < 4) and sum(placed.values()) <= 4
 
 
 def busy_day(seed=0):
