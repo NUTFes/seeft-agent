@@ -92,6 +92,10 @@ def main() -> None:
              else f"{plan.shortage_bound} より少なくはならない。これが最小かは不明")
     print(f"✓ wrote {args.out}")
     print(f"  最低人数を割るタスク × コマ: {plan.shortages}({proof})")
+    if plan.shortages > plan.fewest:
+        far = run_hard_checks(schema, shift, constraints).far_short
+        print(f"    1つの業務に不足が集まらないように分けた(集めてよければ {plan.fewest} まで減る)。"
+              f"最低人数の半分に届かないのは {far[0]}、8割に届かないのは {far[1]}")
     more, where = shortages_by_meals(schema, constraints, plan, args.time_limit)
     if more:
         print(f"    うち、食事を優先したために増えた分: {more}")

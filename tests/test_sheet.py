@@ -13,6 +13,7 @@ from seeft_diagnose.sheet import (
 from seeft_eval.hard_checks import build_hard_constraints
 from seeft_method_b.compiler import plan_headcount
 from seeft_method_b.run import generate_shift
+from seeft_normalize.schema import Assignment, Availability, Person
 from test_diagnose import SLOTS, make_schema
 
 
@@ -207,6 +208,19 @@ def test_past_gap_is_not_asked_again_after_an_answer():
     s = make_schema(dict(task_id="T", min_staff=2))
     assert [f.kind for f in diagnose(s, use_past=True)] == ["past_gap"]
     assert diagnose(apply_fixes(s, [Fix(task_id="T", keep=True, reason="確認")]), use_past=True) == []
+
+
+def test_small_gap_is_asked_only_if_absent_people_may_have_been_counted():
+    """最低4名に3名。ふだんは聞かないが、担当局に1日中来られない人がいれば、その人も数えた人数かもしれない。"""
+    def gap(away):
+        s = make_schema(dict(task_id="T", min_staff=4))
+        s.people += [Person(person_id=p, name=p, bureau="総務局") for p in ("C", "D")]
+        s.assignments = [Assignment(person_id=p, slot_id=x, task_id="T", status="assigned") for p in ("A", "B", "C") for x in SLOTS]
+        s.availability = [Availability(person_id=p, slot_id=x, available=False) for p, n in away.items() for x in SLOTS[:n]]
+        return [f for f in diagnose(s, use_past=True) if f.kind == "past_gap"]
+    assert gap({}) == gap({"D": 71}) == []
+    found, = gap({"D": 72})
+    assert "総務局には、この日ずっと来られない人が1名いる" in found.facts[-1]
 
 
 def test_formula_like_name_stays_text(tmp_path):

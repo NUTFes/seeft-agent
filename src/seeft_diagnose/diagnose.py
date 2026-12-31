@@ -373,17 +373,25 @@ def _past_gaps(schema: IntermediateSchema, cap: Capacity) -> list[Finding]:
     ctx = EvalContext(schema, schema.assignments)
     out = []
     answers = last_answers(schema)
+    here = {pid for pid in ctx.people for sid in ctx.slots if (pid, sid) not in ctx.unavailable}
+    away = [p.bureau for pid, p in ctx.people.items() if pid not in here]
     for tid, t in cap.tasks.items():
         # 回答をもらった業務は、過去と違っていても聞き直さない
         if not t.min_staff or not cap.active[tid] or tid in answers:
             continue
         actual = [len(ctx.members.get((tid, cap.slots[i]), ())) for i in sorted(cap.active[tid])]
         mid = median(actual)
-        if mid > PAST_RATIO * t.min_staff:
+        # 海外などで1日中来られない人も数えて、人数を決めた業務があった。不足がその人数以内なら、それを疑う
+        absent = sum(belongs(b, t.owner_bureau) for b in away)
+        counted = any(actual) and absent >= t.min_staff - mid > 0
+        if mid > PAST_RATIO * t.min_staff and not counted:
             continue
         facts = (["過去のシフトでは、1日を通して誰も入っていない"] if not any(actual) else
                  [f"最低{t.min_staff}名に対し、過去のシフトの中央値は{mid:g}名"
                   f"(最少{min(actual)}名・最多{max(actual)}名)"])
+        if counted:
+            facts.append(f"{t.owner_bureau}には、この日ずっと来られない人が{absent}名いる。"
+                         "その人も数えて決めた人数かもしれない")
         out.append(Finding(
             kind="past_gap", ask=t.owner_bureau or ALL, title=_label(t), facts=facts,
             question="この業務は今も必要ですか？名簿外の人が担当していますか？" if not any(actual)

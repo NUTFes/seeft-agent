@@ -68,6 +68,8 @@ def format_report(r: EvalReport) -> str:
         *(f"  {t:13}{n:6}" + (f"  {versus(n, ref[t], 5)}" if ref else "")
           for t, n in hard.counts.items()),
         *(f"  {t:13}未評価  {reason}" for t, reason in hard.not_evaluated.items()),
+        *([f"  staff_min の内訳: 最低人数の半分に届かない {hard.far_short[0]}、8割に届かない {hard.far_short[1]}"]
+          if hard.far_short else []),
         f"  参考: 稼働時間外の割り当て {hard.assigned_outside_window}、"
         f"対象外タスクの割り当て {hard.assigned_out_of_scope}",
         *([f"  参考: 守れていない「できれば」の決まり {len(hard.unmet_wishes)}"] if hard.unmet_wishes else []),

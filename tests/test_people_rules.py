@@ -114,7 +114,7 @@ def random_day(seed):
 
 @pytest.mark.parametrize("seed", range(120))
 def test_best_arrangement_is_found(seed):
-    """全部の置き方を試しても、守れない決まり → 人数の不足 の順で、これより良いものはない。"""
+    """全部の置き方を試しても、守れない決まり → 人数の大きな不足 → 不足 の順で、これより良いものはない。"""
     s, _ = random_day(seed)
     absent = {v.person_id for v in s.availability if not v.available and v.slot_id == SLOTS[0]}
 
@@ -126,7 +126,7 @@ def test_best_arrangement_is_found(seed):
         if any(v.type == "person" and v.cells and len(v.cells) == 1 and v.slot_id for v in r.violations):
             return None  # 入れない決まりは、必ず守る
         lack = sum(max(0, t.min_staff - sum(a.task_id == t.task_id for a in shift)) for t in s.tasks)
-        return c["person"], c["staff_min"], lack, len(r.unmet_wishes)
+        return c["person"], *r.far_short, c["staff_min"], lack, len(r.unmet_wishes)
 
     options = [[None] if p in absent else [None, "T", "U", "V"] for p in "ABCX"]
     best = min(x for ts in product(*options)

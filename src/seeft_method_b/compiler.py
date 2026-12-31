@@ -11,16 +11,17 @@ person の決まりがある人だけは、1人ずつ区別する。member の�
 (並列に解くと、同点の解のどれが返るか決まらない)。
 コマをまたぐ type(休憩・移動・交代など)は、個人を割り当てる段階(roster.py)で扱う。
 
-解き方は3段階。
-1. 最低人数を割るタスク × コマの数を最小にする
+解き方は4段階。
+1. 人が大きく足りないタスク × コマの数を最小にする。最低人数の半分に届かない数、8割に届かない数の順(ROUGH)
+   (2 だけだと、件数を減らすために、大人数の業務1つに不足が集まる。46人の業務が14人になった例がある)
+2. 最低人数を割るタスク × コマの数を最小にする
    (hard だが、人が足りない日は守りきれない。守れないときも解を返し、不足を明示する)
-2. 1 の件数を増やさずに、足りない人数の合計を最小にする
-   (1 だけだと、大人数の業務を0人にして他を満たす解が選ばれやすい)
-3. 1 と 2 を保ったまま、soft の点を最大にする
+3. 足りない人数の合計を最小にする
+4. ここまでを保ったまま、soft の点を最大にする
 person・member の決まりがあれば、1 の前に、守れない数を最小にする。人数より優先する。
 両方は守れないときは、名前を挙げた person を優先する。
-member の人数に足りない分は、2 に含める。
-「できれば」のものは、2 の後に最小にする。
+member の人数に足りない分は、3 に含める。
+「できれば」のものは、3 の後に最小にする。
 
 在席一意性(H1)と不在尊重(H2)は、宣言がなくても常に守る。
 
@@ -38,6 +39,7 @@ from math import ceil
 from ortools.sat.python import cp_model
 
 from seeft_eval.context import EvalContext
+from seeft_eval.hard_checks import ROUGH
 from seeft_normalize.schema import Constraint, IntermediateSchema, belongs
 
 from .declarations import ROSTER_PARAMS, staffed_tasks
@@ -55,7 +57,8 @@ class HeadcountPlan:
     meals: dict[tuple[str, str], str] = field(default_factory=dict)  # (人, コマ) → 食事の task_id
     short: dict[str, int] = field(default_factory=dict)  # コマ → 最低人数を割ったタスクの数
     shortages: int = 0        # その合計
-    shortage_bound: int = 0   # これより少なくはできないと証明できた数
+    shortage_bound: int = 0   # 不足を1つの業務に集めない限り、これより少なくはできないと証明できた数
+    fewest: int = 0           # 不足を1つの業務に集めてよければ、減らせる件数の下限
     labels: dict[tuple[str, str], str] = field(default_factory=dict)  # 区別した人の札(people.py)
     soft_optimal: bool = True  # 人数の点が最大だと証明できたか
     seconds: float = 0
@@ -70,6 +73,8 @@ class _Model:
     counts: dict[str, dict[str, cp_model.IntVar]] = field(default_factory=dict)  # タスク → 局
     shortages: list[cp_model.IntVar] = field(default_factory=list)
     missing: list[cp_model.IntVar] = field(default_factory=list)  # 最低人数に足りない人数
+    rough: list[list[tuple[int, cp_model.IntVar, cp_model.IntVar]]] = field(  # ROUGH の割合ごとの
+        default_factory=lambda: [[] for _ in ROUGH])  # (足りなくてよい人数, 足りない人数, それを超えたか)
     rewards: list = field(default_factory=list)  # soft の点(SCALE 倍の整数)
     has_target: set[str] = field(default_factory=set)  # 適性人数が宣言されたタスク
     apart: set[str] = field(default_factory=set)  # 区別した人の札
@@ -102,6 +107,13 @@ def _staff_min(c: Constraint, m: _Model, row: _Row) -> None:
         m.cp.add(missing <= n * short)
         m.shortages.append(short)
         m.missing.append(missing)
+        for out, ratio in zip(m.rough, ROUGH):
+            if (spare := n - ceil(ratio * n)) > 0:  # 0 なら、最低人数を割ったかどうかと同じ
+                far = m.cp.new_bool_var("")
+                m.cp.add(missing <= spare + (n - spare) * far)
+                out.append((spare, missing, far))
+            else:
+                out.append((0, missing, short))
 
 
 def _staff_max(c: Constraint, m: _Model, row: _Row) -> None:
@@ -223,9 +235,20 @@ def _solve(cp: cp_model.CpModel, models: list[_Model], extra: list[cp_model.IntV
     shortages = [x for m in models for x in m.shortages]
     cp.minimize(sum(shortages))
     run()
+    bound = ceil(solver.best_objective_bound - 1e-6)
+    plan.fewest += bound
+    # 大きく足りない業務がなければ、解き直さなくてよい
+    if any(solver.value(lack) > spare for m in models for level in m.rough for spare, lack, _ in level):
+        for i in range(len(ROUGH)):
+            far = [x for m in models for _, _, x in m.rough[i]]
+            cp.minimize(sum(far))
+            if run() != cp_model.UNKNOWN:
+                cp.add(sum(far) <= sum(solver.value(x) for x in far))
+        cp.minimize(sum(shortages))
+        if run() != cp_model.UNKNOWN:
+            bound = max(bound, ceil(solver.best_objective_bound - 1e-6))
     for m in models:
         plan.short[m.slot_id] = sum(solver.boolean_value(x) for x in m.shortages)
-    bound = ceil(solver.best_objective_bound - 1e-6)
     cp.add(sum(shortages) <= sum(plan.short[m.slot_id] for m in models))
 
     missing = [x for m in models for x in m.missing]

@@ -134,7 +134,7 @@ def random_day(seed):
 
 @pytest.mark.parametrize("seed", [*range(120), 1230, 1300, 1927, 1949])
 def test_best_arrangement_is_found(seed):
-    """全部の置き方を試しても、守れない指名 → ほかの決まり → 人数の不足 の順で、これより良いものはない。"""
+    """全部の置き方を試しても、守れない指名 → ほかの決まり → 人数の大きな不足 → 不足 の順で、これより良いものはない。"""
     s, _ = random_day(seed)
     absent = {v.person_id for v in s.availability if not v.available and v.slot_id == SLOTS[0]}
     rules = {c.constraint_id: c.params for c in s.constraints}
@@ -157,7 +157,7 @@ def test_best_arrangement_is_found(seed):
             elif v.type == "person":
                 named += 1
         lack += sum(max(0, t.min_staff - sum(a.task_id == t.task_id for a in shift)) for t in s.tasks)
-        return named, broken, r.counts["staff_min"], lack, wishes
+        return named, broken, *r.far_short, r.counts["staff_min"], lack, wishes
 
     options = [[None] if p in absent else [None, "T", "U", "V"] for p in "ABCX"]
     best = min(x for ts in product(*options)

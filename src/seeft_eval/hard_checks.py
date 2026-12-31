@@ -17,6 +17,7 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Callable, Iterable
 from itertools import groupby
+from math import ceil
 
 from pydantic import BaseModel
 
@@ -28,6 +29,9 @@ from .member_rules import who_text
 from .people_rules import PeopleRules, empty_slots, missing_slots
 from .violation import Violation
 
+# 最低人数のこの割合(切り上げ)に届かなければ「大きく足りない」。件数だけを見ると、
+# 1つの大きな業務に不足を集めたシフトがよく見えてしまう。方式B も、先に書いた割合から順に減らす
+ROUGH = (0.5, 0.8)
 PEOPLE_TYPES = ("person", "member")  # 委員が決めた、誰を入れるかの決まり
 
 NOT_EVALUATED = {
@@ -44,6 +48,7 @@ class HardCheckResult(BaseModel):
     # H1–H10 では違反にならないが、多ければシフト表を疑うべき割り当て(人 × コマ)
     assigned_outside_window: int   # タスクの稼働時間外
     assigned_out_of_scope: int     # 対象(day × weather)にない task_id
+    far_short: list[int] = []      # ROUGH の割合ごとの、それに届かないタスク × コマの数。staff_min の内訳
 
     @property
     def total(self) -> int:
@@ -249,6 +254,9 @@ def run_hard_checks(schema: IntermediateSchema, assignments: Iterable[Assignment
             active = set(ctx.active_slots(task))
             outside += sum(n for sid, n in placed.items() if sid not in active)
 
+    needs = [(c.params["task_id"], c.params["n"]) for c in constraints if c.type == "staff_min"]
+    far = [sum(len(ctx.members.get((tid, sid), ())) < ceil(ratio * n)
+               for tid, n in needs if tid in ctx.tasks for sid in ctx.active_slots(ctx.tasks[tid])) for ratio in ROUGH]
     found = Counter(v.type for v in violations)
     return HardCheckResult(
         violations=violations,
@@ -257,4 +265,5 @@ def run_hard_checks(schema: IntermediateSchema, assignments: Iterable[Assignment
         not_evaluated=NOT_EVALUATED,
         assigned_outside_window=outside,
         assigned_out_of_scope=out_of_scope,
+        far_short=far,
     )
