@@ -63,7 +63,8 @@ _NUMBER = r"\D{0,3}?(?P<n>\d+)?"
 _FLAG_WORDS = [("車を出せる人", r"車(?:持ち)?必須"), ("検便を出した人", r"検便"), ("テントを立てられる人", r"テント立て"),
                ("新入生", r"新入生"), ("院生", r"M1・?M2")]
 _DEPT = re.compile(r"(?P<name>[^\s、,，+＋/()()。::0-9]*?)部門(?:員|担当|(?=で構成|のみ|だけ|を優先))")
-_ASK = re.compile(r"部門|委員長|局長|音響|[^他]局員|学年|女性|男性")
+_BUREAU = re.compile(r"(?P<name>[^\s、,，+＋/()()。::0-9]*?局)員?\s*[::]?\s*(?P<n>[1-9]\d*)\s*[人名](?P<bound>以上|まで)?")
+_ASK = re.compile(r"部門|委員長|局長|音響|局員|他局|学年|女性|男性")
 
 
 def _abbreviated(name: str, owner: str | None, schema: IntermediateSchema) -> str | None:
@@ -78,6 +79,8 @@ def draft_members(task: Task, schema: IntermediateSchema, words: dict[str, list[
     """備考から、部門・車などの決まりを抜き出す。(下書き, 人が決めること)
 
     「のみ」「だけ」「全員」が続けば「だけ」、そうでなければ「1人以上」(人数があれば、その人数以上)とする。
+    「他局員：4人」は、借りてよい人数とみて「4人まで」とする。「情報局員2人」は来てほしい人数とみて「2人以上」とし、
+    担当局だけの業務なら「ちょうど2人」とする。
     """
     text = clean(task.notes)
     items, asks, used = [], [], []
@@ -110,6 +113,14 @@ def draft_members(task: Task, schema: IntermediateSchema, words: dict[str, list[
             who = words[full + "部門"]
         if who:
             add(who[0].removeprefix("dept:").removesuffix("部門") + "部門", m.start(), m.end(), "全員" in m["name"])
+    for m in _BUREAU.finditer(text):
+        who = words.get(name_key(m["name"]))
+        if not who or not who[0].startswith("bureau:"):
+            continue
+        guest = task.level == 3 and not belongs(task.owner_bureau or "", m["name"])
+        count = m["n"] + "人" + (m["bound"] or ("まで" if who == [OTHER] else "" if guest else "以上"))
+        used.append(m.span())
+        items.append({"業務": task.name, "どんな人": m["name"], "何人": count if count[-1] != "人" else "ちょうど" + count})
     left = "".join(" " if any(a <= i < b for a, b in used) else ch for i, ch in enumerate(text))
     if m := _ASK.search(left):
         near = ""

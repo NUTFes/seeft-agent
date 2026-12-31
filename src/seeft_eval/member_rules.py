@@ -27,7 +27,7 @@ FLAGS = {"rookie": "新入生", "car": "車を出せる人", "license": "準中�
 GENDERS = {"gender:男性", "gender:女性"}
 GRADES = {f"grade:{g}" for g in ("B1", "B2", "B3", "B4", "M1", "M2", "D1", "D2", "D3")}
 ROLES = {f"role:{r}" for r in ("委員長", "副委員長", "局長", "副局長", "部門長")}
-# 所属や役職で挙げた人は、担当局の人だけの業務にも入れる(「部門員のみ」「部門長のみ」)
+# 所属や役職で挙げた人は、担当局の人だけの業務にも入れる(「部門員のみ」「部門長のみ」「他局の人を2人まで」)
 ORGANIZATION = ("bureau:", "dept:", "role:")
 
 _HAS = {

@@ -97,6 +97,27 @@ def test_only_the_department_may_come_from_another_bureau():
             level(member("a", "min", "dept:国際団体", 1))] == [1, 0, 1, 1]
 
 
+@pytest.mark.parametrize("bound, n, who, guests, broken", [
+    ("max", 1, "bureau:他局", 1, 0), ("exact", 1, "bureau:企画局", 1, 0), ("max", 1, "bureau:他局", 2, 4),
+    ("min", 1, "bureau:企画局", 1, 4),   # 上限がないので、担当局だけの業務の例外にはしない
+    ("max", 1, "dept:国際団体", 1, 4)])  # 部門の「まで」は上限を決めただけで、頼んではいない
+def test_as_many_guests_as_written_may_enter_an_owner_only_task(bound, n, who, guests, broken):
+    s = with_rules(crew(DAY | dict(level=3), dept="XY"), member("a", bound, who, n))
+    s.people.append(Person(person_id="Y", name="Y", bureau="企画局", affiliations=["国際団体"]))
+    work = put("A", "T", *ALL_DAY) + [x for p in "XY"[:guests] for x in put(p, "T", *ALL_DAY)]
+    assert len([v for v in run_hard_checks(s, work).violations if v.type != "availability"]) == broken
+
+
+def test_guests_are_borrowed_only_up_to_the_written_number():
+    """最低3人の担当局だけの業務に、担当局は2人。他局から1人だけ借りる。"""
+    s = with_rules(crew(DAY | dict(level=3, min_staff=3, max_staff=4), away={("C", i) for i in ALL_DAY}),
+                   member("a", "max", "bureau:他局", 1))
+    s.people.append(Person(person_id="Y", name="Y", bureau="企画局"))
+    shift, plan = generate_shift(s, steps=2000)
+    there = [{a.person_id for a in shift if a.task_id == "T" and a.slot_id == SLOTS[i]} for i in ALL_DAY]
+    assert plan.shortages == 0 and all({"A", "B"} < x and len(x) == 3 for x in there)
+
+
 def test_the_only_qualified_person_may_eat():
     meal = dict(task_id="M", name="朝 食事", start_time="06:00", end_time="07:00")
     work = put("A", "M", 0, 1) + put("A", "T", 2, 3)
@@ -112,7 +133,8 @@ def test_task_without_a_headcount_is_not_checked():
 # ---- シフト作成 ---------------------------------------------------------------
 
 def random_day(seed):
-    """1コマ・4人・3業務と、でたらめな決まり。"""
+    """1コマ・4人・3業務と、でたらめな決まり。5000番からは、局の人数の決まりも混ぜる。"""
+    kinds = ["car", "rookie", "dept:国際団体", "car dept:国際団体"] + ["bureau:他局", "bureau:企画局"] * 2 * (seed >= 5000)
     rng = random.Random(seed)
     tasks = []
     for t in "TUV":
@@ -124,7 +146,7 @@ def random_day(seed):
     rules = []
     for i in range(rng.randint(1, 3)):
         bound = rng.choice(["all", "none", "min", "min", "max", "exact"])
-        rules.append(member(f"r{i}", bound, rng.choice(["car", "rookie", "dept:国際団体", "car dept:国際団体"]),
+        rules.append(member(f"r{i}", bound, rng.choice(kinds),
                             rng.randint(1, 2) if bound in ("min", "max", "exact") else None,
                             task=rng.choice("TUV"), hardness="soft" if rng.random() < .25 else "hard"))
     if rng.random() < .4:
@@ -132,7 +154,7 @@ def random_day(seed):
     return with_rules(s, *rules), rng
 
 
-@pytest.mark.parametrize("seed", [*range(120), 1230, 1300, 1927, 1949])
+@pytest.mark.parametrize("seed", [*range(120), 1230, 1300, 1927, 1949, *range(5000, 5080)])
 def test_best_arrangement_is_found(seed):
     """全部の置き方を試しても、守れない指名 → ほかの決まり → 人数の大きな不足 → 不足 の順で、これより良いものはない。"""
     s, _ = random_day(seed)
@@ -262,7 +284,9 @@ def world():
              task("T5", "撮影", "SNS部門担当"), task("T6", "見送り", "局長タスク"), task("T7", "設営", "他局員：4人"),
              task("T8", "旗", "A+新入生1人"), task("T9", "洗濯", "M1M2に任せたい"),
              task("TA", "案内", None, detail_raw="国団部門で構成"), task("TB", "見回り", "黄色い服", detail_raw="国団部門を優先的に投入"),
-             task("TC", "撤収", "団体部門で構成"), car="A", rookie="B", dept="ABX")
+             task("TC", "撤収", "団体部門で構成"), task("TD", "誘導", "企画局員2人、田中"),
+             task("TE", "運営", "企画局員2名", level=3), task("TF", "台本", "ボイッサーが、他局の人"),
+             task("TG", "受付", "企画局員数名"), car="A", rookie="B", dept="ABX")
     s.people[3].role = ["局長"]
     return s
 
@@ -309,6 +333,7 @@ def test_draft(world):
     assert got == {("氷購入", "車を出せる人", "1人以上", False), ("国際閉店チェック", "国際団体部門", "だけ", False),
                    ("朝ご飯", "国際団体部門", "2人以上", True), ("国際団体片付け", "国際団体部門", "だけ", False),
                    ("旗", "新入生", "1人以上", False), ("洗濯", "院生", "だけ", True),
+                   ("設営", "他局", "4人まで", False), ("誘導", "企画局", "2人以上", False), ("運営", "企画局", "ちょうど2人", False),
                    ("案内", "国際団体部門", "だけ", False), ("見回り", "国際団体部門", "1人以上", True)}
     assert next(x for x in items if x["業務"] == "見回り")["元の文"] == "黄色い服 / 国団部門を優先的に投入"
-    assert [a.split("(")[0] for a in asks] == ["撮影", "見送り", "撤収"] and "名簿にいない" in asks[0]
+    assert [a.split("(")[0] for a in asks] == ["撮影", "見送り", "撤収", "台本", "受付"] and "名簿にいない" in asks[0]

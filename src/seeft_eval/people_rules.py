@@ -172,6 +172,11 @@ class PeopleRules:
         else:
             self.quotas.append(Quota(c, who, task.task_id, slots, 0 if p.bound == "max" else p.n,
                                      None if p.bound == "min" else p.n))
+            # 「他局の人を2人まで」「ちょうど2人」は、その人数だけ頼むという意味なので、担当局だけの業務にも入れる。
+            # 「2人以上」は上限がないので、例外にしない(担当局だけという決まりが意味を失う)
+            invited = {"max": ("bureau:",), "exact": ORGANIZATION}.get(p.bound)
+            if hard and invited and not (p.start or p.end):
+                self.exempt |= {(task.task_id, pid) for pid in fits([w for w in p.who if w.startswith(invited)])}
 
     def __bool__(self) -> bool:
         return bool(self.always or self.any_of or self.banned or self.quotas or self.closed)
