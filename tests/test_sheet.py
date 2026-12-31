@@ -230,6 +230,31 @@ def test_formula_like_name_stays_text(tmp_path):
     assert cell.data_type == "s"
 
 
+def test_only_the_questions_with_the_largest_effect_are_kept(tmp_path):
+    """影響の大きい順に選び、並びは元のまま。省いた数をシートに書き、答えた後は次の質問が出てくる。"""
+    s = make_schema(*[dict(task_id=f"T{n}", min_staff=n, end_time="06:15" if n < 5 else None) for n in (2, 6, 3, 4)],
+                    dict(task_id="X", name="企画の業務", min_staff=2, owner_bureau="企画局"))
+    found = diagnose(s, use_past=True)
+    every = [r.task.task_id for r in build_rows(s, found)["総務局"].rows]
+    tab = build_rows(s, found, top=2)["総務局"]
+    kept = {r.task.task_id for r in tab.rows}
+    assert set(every) == {"T2", "T3", "T4", "T6"} and kept == {"T6", "T4"} and tab.left_out == 2
+    assert [r.task.task_id for r in tab.rows] == [t for t in every if t in kept]
+    assert len(build_rows(s, found, top=2)["企画局"].rows) == 1  # 局ごとに数える
+    write_sheet(tmp_path / "q.xlsx", s, found, top=2)
+    text = [c.value for c in load_workbook(tmp_path / "q.xlsx")["総務局"]["A"]]
+    assert any("残りの2問" in str(x) for x in text)
+    fixed = apply_fixes(s, [Fix(task_id="T4", min_staff=0, reason="確認")])
+    assert "T3" in {r.task.task_id for r in build_rows(fixed, diagnose(fixed, use_past=True), top=2)["総務局"].rows}
+
+
+def test_question_about_the_whole_bureau_is_always_kept():
+    s = make_schema(*[dict(task_id=f"T{n}", min_staff=n) for n in (2, 6, 3)])
+    s.availability = [Availability(person_id="A", slot_id=SLOTS[0], available=True)]
+    rows = build_rows(s, diagnose(s, use_past=True), top=1)["総務局"].rows
+    assert len(rows) == 1 and rows[0].title.startswith("希望データがない人が")
+
+
 def test_no_findings_still_writes_a_file(tmp_path):
     assert write_sheet(tmp_path / "q.xlsx", make_schema(), []) == {}
     assert len(SLOTS) == 72 and (tmp_path / "q.xlsx").exists()

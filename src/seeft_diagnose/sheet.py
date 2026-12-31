@@ -5,6 +5,8 @@
 「本当に必要な人数」が分からなくなるため。候補は診断の Markdown のほうにある。
 人が足りない時間は、シートの上に1回だけ書く。業務の行ごとに「28名足りない」と書くと、
 その業務だけで28名足りないように読めるため。
+質問が多いと答えてもらえないので、局ごとに、答えで変わる人数 × 時間が大きいものだけに絞れる(top)。
+省いた質問は、答えを反映して作り直した次の質問票に出てくる。
 """
 
 from __future__ import annotations
@@ -44,6 +46,8 @@ MEAL_COLUMN = FIELDS["meal_slots"]  # 食事の質問があるシートだけに
 OPTIONAL = {MEAL_COLUMN: "meal_slots", WHO: "who", COUNT: "count"}  # 列 → それを使う質問の項目
 COUNT_CHOICES = ["だけ", "1人以上", "2人以上", "3人以上", "できれば1人以上"]
 MEAL_CHOICES = [15, 30, 45, 60, 90, 120]  # 選択肢(分)
+# 答えが人数に直接は響かない質問(人選、仮の人数の確認)の重み。人数を変える質問を先に聞く
+INDIRECT = 0.5
 NO_TASK = "-"   # 業務に結び付かない質問の整理番号。答えはメモに書いてもらう
 
 _FONT = "Yu Gothic"  # Excel の Windows・Mac 両方にある日本語フォント
@@ -62,6 +66,7 @@ class Row:
     fields: set[str] = field(default_factory=set)
     can_ask_others: bool = False  # 他局に頼めば解消しうる
     who: str = ""  # 「どんな人」の欄に先に書いておく候補
+    weight: float = 0  # 答えで変わりうる大きさ(人 × コマ)。絞るときに使う
 
     @property
     def text(self) -> str:
@@ -79,14 +84,25 @@ class Row:
 class Tab:
     rows: list[Row]
     shortages: list[str]  # シートの上に書く不足の説明。Row.shortages の番号は1から
+    left_out: int = 0     # 絞ったために載せていない質問の数
 
 
 def _tab_of(t: Task, bureaus: set[str]) -> str:
     return t.owner_bureau if t.owner_bureau in bureaus and not t.is_cross_bureau else ALL_TAB
 
 
-def build_rows(schema: IntermediateSchema, findings: list[Finding]) -> dict[str, Tab]:
-    """シート名(局) → 質問。行は findings の順(矛盾が先)に並べる。"""
+def _weight(f: Finding, t: Task, cap: Capacity) -> float:
+    """矛盾のほかの質問の大きさ(人 × コマ)。"""
+    if f.kind == "past_gap":
+        return f.size
+    staff = t.min_staff or t.opt_staff or (t.past_staff.seen if t.past_staff else 0) or 1
+    work = staff * (len(cap.active.get(t.task_id, ())) or 4)  # 時刻が空欄なら1時間とみなす
+    unknown = f.kind == "missing" and (not cap.active.get(t.task_id) or (t.min_staff is None and t.opt_staff is None))
+    return work * (1 if f.kind == "people" or unknown else INDIRECT)
+
+
+def build_rows(schema: IntermediateSchema, findings: list[Finding], top: int | None = None) -> dict[str, Tab]:
+    """シート名(局) → 質問。行は findings の順(矛盾が先)に並べる。top があれば、局ごとに大きいものだけを残す。"""
     cap = Capacity.of(schema)
     tasks = {t.task_id: t for t in schema.tasks}  # cap.tasks には食事が入っていない
     index = {sid: i for i, sid in enumerate(cap.slots)}
@@ -111,7 +127,8 @@ def build_rows(schema: IntermediateSchema, findings: list[Finding]) -> dict[str,
         return row
 
     def add_open(tab: str, title: str, text: str) -> None:
-        tabs[tab][f"{title}{text}"] = Row(title, texts=[text])
+        # 業務に結び付かない質問は、局全体に関わるので必ず残す
+        tabs[tab][f"{title}{text}"] = Row(title, texts=[text], weight=float("inf"))
 
     for f in findings:
         tag = f"【{KINDS[f.kind]}】"
@@ -125,6 +142,7 @@ def build_rows(schema: IntermediateSchema, findings: list[Finding]) -> dict[str,
             for tid in sorted((t for t in effect if effect[t]), key=lambda t: -effect[t]):
                 t = cap.tasks[tid]
                 row = add(t, None, ["min_staff"])
+                row.weight += effect[tid]
                 row.shortages.append(number(_tab_of(t, bureaus), f))
                 row.can_ask_others |= f.ask != ALL and t.level == 3
             if not any(effect.values()):
@@ -137,6 +155,7 @@ def build_rows(schema: IntermediateSchema, findings: list[Finding]) -> dict[str,
                 # 質問票では「レベル」を「入れる人」の欄で答えてもらう
                 facts = [x.replace("レベルが", "入れる人(レベル)が") for x in f.facts]
                 row = add(tasks[tid], tag + "。".join(facts) + "。" + f.question, f.fields)
+                row.weight += _weight(f, tasks[tid], cap)
                 row.who = row.who or "、".join(who_words(f.who))
         elif f.kind == "tight":
             add_open(ALL_TAB if f.ask == ALL else f.ask, f.title,
@@ -148,7 +167,12 @@ def build_rows(schema: IntermediateSchema, findings: list[Finding]) -> dict[str,
             add_open(bureau, f"希望データがない人が{len(lost)}名いる",
                      f"【{KINDS['missing']}】{'、'.join(lost)}。このままだと、全時間帯で出勤できるとみなす。"
                      "希望を再提出してもらえますか？")
-    return {tab: Tab(list(tabs[tab].values()), shortages[tab])
+
+    def pick(rows: list[Row]) -> list[Row]:
+        kept = sorted(range(len(rows)), key=lambda i: (-rows[i].weight, i))[:top]
+        return [rows[i] for i in sorted(kept)]
+
+    return {tab: Tab(kept := pick(list(tabs[tab].values())), shortages[tab], len(tabs[tab]) - len(kept))
             for tab in sorted(tabs, key=lambda x: (x != ALL_TAB, x))}
 
 
@@ -190,9 +214,9 @@ def _now(t: Task, schema: IntermediateSchema) -> str:
 
 
 def write_sheet(path: str | Path, schema: IntermediateSchema,
-                findings: list[Finding]) -> dict[str, int]:
-    """質問票を書き、シートごとの質問数を返す。"""
-    tabs = build_rows(schema, findings)
+                findings: list[Finding], top: int | None = None) -> dict[str, Tab]:
+    """質問票を書き、シートごとの質問を返す。"""
+    tabs = build_rows(schema, findings, top)
     owners = sorted(schema.bureaus) + sorted(cross_bureaus(schema))
     scope = schema.meta.get("scope", {})
     label = " ".join(x for x in (schema.meta.get("source"), scope.get("day"),
@@ -204,7 +228,7 @@ def write_sheet(path: str | Path, schema: IntermediateSchema,
     if not tabs:
         wb.create_sheet("質問なし")["A1"] = "確認が必要な点は見つからなかった"
     wb.save(path)
-    return {name: len(tab.rows) for name, tab in tabs.items()}
+    return tabs
 
 
 def _lines(text: str, width: int) -> int:
@@ -229,6 +253,8 @@ def _write_tab(ws, name: str, tab: Tab, schema: IntermediateSchema, label: str,
     if WHO in header:
         notes.append(f"3. 【{KINDS['habit']}】は、過去のシフトの偏りから見つけた候補で、決まりとは限らない。"
                      f"決まりなら「{COUNT}」を選ぶ(「{WHO}」が違えば直す)。たまたまなら「{KEEP}」を選ぶ。")
+    if tab.left_out:
+        notes.append(f"{len(notes) + 1}. 影響の大きい{len(rows)}問に絞っている。残りの{tab.left_out}問は、必要なら次の質問票で聞く。")
     if tab.shortages:
         notes += [f"{len(notes) + 1}. 矛盾の質問は、減らせたときの効果が大きい順に並んでいる。", "",
                   "人が足りない時間(同じ時間の業務を全部合わせた不足。1つの業務での不足ではない)",

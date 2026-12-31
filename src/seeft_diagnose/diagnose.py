@@ -460,6 +460,8 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("schema", help="正規化レイヤーが出力した中間スキーマ JSON")
     ap.add_argument("--sheet", help="局ごとの記入欄が付いた質問票(.xlsx)の出力先")
+    ap.add_argument("--top", type=int, default=10, metavar="N",
+                    help="質問票に載せる、局ごとの質問の数。影響の大きいものから選ぶ。0 なら全部(既定は10)")
     ap.add_argument("--answers", nargs="+", default=[], metavar="XLSX",
                     help="記入済みの質問票。局ごとに別々のファイルで返ってきてもよい")
     ap.add_argument("--fixes", help="委員の回答を反映する修正 JSON")
@@ -471,6 +473,8 @@ def main() -> None:
     ap.add_argument("--save-schema", help="修正を反映した中間スキーマの出力先")
     args = ap.parse_args()
 
+    if args.top < 0:
+        ap.error("--top は0以上にする")
     schema = IntermediateSchema.model_validate_json(Path(args.schema).read_text(encoding="utf-8"))
     if args.fixes:
         schema = apply_fixes(schema, load_fixes(args.fixes))
@@ -494,8 +498,11 @@ def main() -> None:
     findings = diagnose(schema, use_past=args.past, habits=pasts)
     text = to_markdown(findings)
     if args.sheet:
-        counts = write_sheet(args.sheet, schema, findings)
-        print(f"✓ wrote {args.sheet}\n  " + "、".join(f"{k} {n}問" for k, n in counts.items()))
+        tabs = write_sheet(args.sheet, schema, findings, args.top or None)
+        print(f"✓ wrote {args.sheet}\n  " + "、".join(
+            f"{k} {len(t.rows)}問" + (f"(ほか{t.left_out}問)" if t.left_out else "") for k, t in tabs.items()))
+        if any(t.left_out for t in tabs.values()) and not args.out:
+            print("  省いた質問は、--out を付けると全部見られる")
     if args.out:
         Path(args.out).write_text(text, encoding="utf-8")
         print(f"✓ wrote {args.out}\n  {text.splitlines()[2]}")
