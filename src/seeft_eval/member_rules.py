@@ -99,16 +99,14 @@ def blank(p: Person, who: list[str]) -> bool:
     return any(w in _BLANK and _BLANK[w](p) for w in who)
 
 
+def who_words(who: list[str]) -> list[str]:
+    """条件を1つずつ「福利厚生部門」「新入生」のような語にする。"""
+    grads = {g for g in GRADES if g[6] in "MD"}
+    out = [*(w for w in who if w not in grads), "院生"] if grads <= set(who) else who
+    return [FLAGS.get(w) or (re.sub(r"(部門)?$", "部門", w[5:], count=1) if w.startswith("dept:")
+                             else w.split(":", 1)[-1]) for w in out]
+
+
 def who_text(who: list[str]) -> str:
-    """「福利厚生部門か新入生」のように、条件を文にする。"""
-    def one(w: str) -> str:
-        kind, _, value = w.partition(":")
-        if w in FLAGS:
-            return FLAGS[w]
-        if kind == "dept":
-            value = re.sub(r"(部門)?$", "部門", value, count=1)
-        return value + "の人"
-    grads = [w for w in who if w.startswith(("grade:M", "grade:D"))]
-    if set(grads) == {g for g in GRADES if g[6] in "MD"}:
-        return "か".join([*(one(w) for w in who if w not in grads), "院生"])
-    return "か".join(map(one, who))
+    """「福利厚生部門の人か新入生」のように、条件を文にする。"""
+    return "か".join(w if w in {*FLAGS.values(), "院生"} else w + "の人" for w in who_words(who))

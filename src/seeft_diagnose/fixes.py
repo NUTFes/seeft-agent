@@ -13,7 +13,20 @@ from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
-from seeft_normalize.schema import IntermediateSchema
+from seeft_eval.member_rules import MemberParams, known_who
+from seeft_normalize.schema import Constraint, IntermediateSchema
+
+ANSWERED = "質問票:"  # 質問票から作った決まりの constraint_id の始まり
+
+
+class MemberAnswer(BaseModel):
+    """どんな人を何人入れるか。seeft_eval/member_rules.py の決まりになる。"""
+    model_config = ConfigDict(extra="forbid")
+
+    who: list[str]
+    bound: str
+    n: int | None = None
+    soft: bool = False  # 「できれば」
 
 
 class Fix(BaseModel):
@@ -30,6 +43,7 @@ class Fix(BaseModel):
     start_time: str | None = Field(default=None, pattern=r"^\d{2}:\d{2}$")
     end_time: str | None = Field(default=None, pattern=r"^\d{2}:\d{2}$")
     meal_slots: int | None = Field(default=None, ge=1)  # 食事の長さ(1コマ = 15分)
+    member: MemberAnswer | None = None
 
 
 def cross_bureaus(schema: IntermediateSchema) -> set[str]:
@@ -54,6 +68,7 @@ def apply_fixes(schema: IntermediateSchema, fixes: list[Fix]) -> IntermediateSch
     log = list(schema.meta.get("rule_fixes", []))
     cross = cross_bureaus(schema)
     owners = cross | schema.bureaus
+    rules, terms = {c.constraint_id: c for c in schema.constraints}, known_who(schema)
     for f in fixes:
         if f.task_id not in tasks:
             raise ValueError(f"修正の task_id が対象のタスクにない: {f.task_id}")
@@ -65,7 +80,14 @@ def apply_fixes(schema: IntermediateSchema, fixes: list[Fix]) -> IntermediateSch
         t = tasks[f.task_id]
         if f.meal_slots and not schema.is_meal(t):
             raise ValueError(f"{f.task_id}: 食事ではないのに、食事の長さがある")
-        new = t.model_copy(update=changes)
+        if f.member:
+            if bad := set(f.member.who) - terms:
+                raise ValueError(f"{f.task_id}: 名簿にない条件: {'、'.join(sorted(bad))}")
+            params = MemberParams(task_id=f.task_id, who=f.member.who, bound=f.member.bound, n=f.member.n)
+            cid = ANSWERED + f.task_id
+            rules[cid] = Constraint(constraint_id=cid, type="member", hardness="soft" if f.member.soft else "hard",
+                                    params=params.model_dump(exclude_none=True))
+        new = t.model_copy(update={k: v for k, v in changes.items() if k != "member"})
         staff = [x for x in (new.min_staff, new.opt_staff, new.max_staff) if x is not None]
         if staff != sorted(staff):
             raise ValueError(f"{f.task_id}: 最低・適性・最大の大小が逆になる: {staff}")
@@ -79,7 +101,8 @@ def apply_fixes(schema: IntermediateSchema, fixes: list[Fix]) -> IntermediateSch
             new.staff_from_past = False
         tasks[f.task_id] = new
         log.append({"task_id": f.task_id, "reason": f.reason,
-                    "from": {k: getattr(t, k) for k in changes}, "to": changes})
+                    "from": {k: getattr(t, k, None) for k in changes}, "to": changes})
     return schema.model_copy(update={
         "tasks": [tasks[t.task_id] for t in schema.tasks],
+        "constraints": list(rules.values()),
         "meta": {**schema.meta, "rule_fixes": log}})

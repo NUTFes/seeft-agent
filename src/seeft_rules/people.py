@@ -37,6 +37,7 @@ from pathlib import Path
 
 import yaml
 
+from seeft_diagnose.fixes import ANSWERED
 from seeft_eval.config import load_config
 from seeft_eval.context import EvalContext
 from seeft_eval.hard_checks import PEOPLE_TYPES
@@ -166,9 +167,9 @@ def read_rules(items, schema: IntermediateSchema) -> list[Constraint]:
 
 
 def apply_rules(schema: IntermediateSchema, rules: list[Constraint]) -> IntermediateSchema:
-    """前に入れた決まりは、置き換える。"""
+    """前にファイルから入れた決まりは、置き換える。質問票の回答から作ったものは残す。"""
     return schema.model_copy(update={
-        "constraints": [c for c in schema.constraints if c.type not in PEOPLE_TYPES] + rules})
+        "constraints": [c for c in schema.constraints if c.type not in PEOPLE_TYPES or c.constraint_id.startswith(ANSWERED)] + rules})
 
 
 def draft(schema: IntermediateSchema) -> tuple[list[dict], list[str]]:

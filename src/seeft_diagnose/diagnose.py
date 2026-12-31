@@ -1,7 +1,7 @@
 """ルールの診断。見つけた点を、担当者に聞く質問の形で返す。
 
     uv run python -m seeft_diagnose.diagnose 中間スキーマJSON
-        [--sheet 質問票.xlsx] [--answers 記入済み.xlsx ...] [--fixes 修正JSON] [--past]
+        [--sheet 質問票.xlsx] [--answers 記入済み.xlsx ...] [--fixes 修正JSON] [--past] [--habits [過去の中間スキーマJSON ...]]
         [--out 診断.md] [--save-schema 反映後のJSON]
 
 種類
@@ -9,6 +9,7 @@
 - missing       記入漏れ: 判定に必要な値がない、または値どうしが食い違う
 - people        人の決まり: 誰を入れるかの決まり(特定の人、部門・車など)が、不在や別の決まりとぶつかる
 - tight         余裕なし: 満たせるが、ほぼ全員が働き続けるので休憩を取れない
+- habit         暗黙の決まり: 過去のシフトで、入った人が特定の部門や資格に偏っている(--habits のときだけ)
 - past_gap      実績との差: 過去の実際の配置が最低人数を大きく下回る(--past のときだけ)
 
 見つけられないもの: 矛盾のない誤り。3人で足りる業務に「8人」とあっても、人が余っていれば
@@ -36,12 +37,13 @@ from seeft_normalize.slots import N_SLOTS, _index_to_time
 
 from .capacity import ALL, Capacity, ranges
 from .fixes import apply_fixes, last_answers, load_fixes
+from .habits import collect_habits
 
 TIGHT_RATIO = 0.9   # 出勤可能な人の9割以上が必要なら「余裕なし」
 TIGHT_SLOTS = 8     # それが2時間以上続くとき
 MEAL_WINDOW = 12    # 食事の時間帯が3時間を超えたら、書き間違いを疑う
 PAST_RATIO = 0.7    # 過去の配置の中央値が、最低人数の7割以下なら聞く
-KINDS = {"contradiction": "矛盾", "missing": "記入漏れ", "people": "人の決まり", "tight": "余裕なし",
+KINDS = {"contradiction": "矛盾", "missing": "記入漏れ", "people": "人の決まり", "habit": "暗黙の決まり?", "tight": "余裕なし",
          "past_gap": "実績との差"}
 
 
@@ -56,6 +58,7 @@ class Finding(BaseModel):
     slots: list[str] = Field(default_factory=list)
     fields: list[str] = Field(default_factory=list)  # 答えてほしい Task の項目
     shortage: str = ""        # 矛盾だけ。いつ・誰が・何名足りないかを1文で書いたもの
+    who: list[str] = Field(default_factory=list)  # 暗黙の決まりだけ。どんな人か(member_rules.py の条件)
     size: int = 0             # 並べ替え用。矛盾では不足の合計(人 × コマ)
 
 
@@ -388,10 +391,32 @@ def _past_gaps(schema: IntermediateSchema, cap: Capacity) -> list[Finding]:
     return out
 
 
-def diagnose(schema: IntermediateSchema, use_past: bool = False) -> list[Finding]:
-    """use_past=False なら、schema.assignments(過去のシフト)は見ない。"""
+def _habits(schema: IntermediateSchema, pasts: Iterable[IntermediateSchema]) -> list[Finding]:
+    """過去のシフトの人選の偏り。決まりとは限らないので、だけ・何人以上・偶然のどれかを聞く。"""
+    answers = last_answers(schema)
+    ruled = {c.params["task_id"] for c in schema.constraints if c.type == "member"}
+    out = []
+    for t, found in collect_habits(schema, pasts):
+        # 決まりを書いた業務、確認済みの業務、やらない業務は聞かない
+        if t.task_id in ruled or answers.get(t.task_id) == {} or t.max_staff == 0:
+            continue
+        facts = [h.fact() + ("" if who else "。今の名簿に、その部門の人はいない") for who, hs in found for h in hs]
+        if t.remark_raw:
+            facts.append(f"備考: {t.remark_raw.strip()}")
+        out.append(Finding(
+            kind="habit", ask=t.owner_bureau or ALL, title=_label(t), facts=facts, task_ids=[t.task_id],
+            question="これは決まりですか？決まりなら、どんな人を何人(「だけ」「1人以上」など)入れるかを教えてください。"
+                     "たまたまなら「今のままでよい」と答えてください。",
+            who=found[0][0], fields=["who", "count"], size=len(found[0][1])))
+    return out
+
+
+def diagnose(schema: IntermediateSchema, use_past: bool = False,
+             habits: Iterable[IntermediateSchema] = ()) -> list[Finding]:
+    """use_past=False なら、schema.assignments(過去のシフト)は見ない。habits は、人選の偏りを調べる過去のシフト。"""
     cap = Capacity.of(schema)
     found = _contradictions(cap) + _missing(schema, cap) + _people(schema) + _tight(cap)
+    found += _habits(schema, habits)
     if use_past:
         found += _past_gaps(schema, cap)
     order = list(KINDS)
@@ -429,6 +454,8 @@ def main() -> None:
     ap.add_argument("--fixes", help="委員の回答を反映する修正 JSON")
     ap.add_argument("--past", action="store_true",
                     help="中間スキーマに入っている過去のシフトとも比べる")
+    ap.add_argument("--habits", nargs="*", metavar="JSON",
+                    help="過去のシフトから、書かれていない人選の決まりの候補を探す。別の年や日の中間スキーマも渡せる")
     ap.add_argument("--out", help="確認票(Markdown)の出力先。省略時は画面に出す")
     ap.add_argument("--save-schema", help="修正を反映した中間スキーマの出力先")
     args = ap.parse_args()
@@ -447,7 +474,13 @@ def main() -> None:
         print(got.summary())
     if args.past and not schema.assignments:
         ap.error("中間スキーマに過去のシフトが入っていないので、--past は使えない")
-    findings = diagnose(schema, use_past=args.past)
+    pasts = []
+    if args.habits is not None:
+        pasts = ([schema] if schema.assignments else []) + [
+            IntermediateSchema.model_validate_json(Path(p).read_text(encoding="utf-8")) for p in args.habits]
+        if not any(p.assignments for p in pasts):
+            ap.error("過去のシフトがないので、--habits で調べられない。シフトの入った中間スキーマを渡す")
+    findings = diagnose(schema, use_past=args.past, habits=pasts)
     text = to_markdown(findings)
     if args.sheet:
         counts = write_sheet(args.sheet, schema, findings)
