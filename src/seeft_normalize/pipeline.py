@@ -17,9 +17,9 @@ from collections import Counter
 from pathlib import Path
 
 from .assignments import normalize_assignments
-from .availability import apply_shift_absences, normalize_availability
+from .availability import apply_all_day_absences, apply_shift_absences, normalize_availability
 from .past import add_past_staff
-from .persons import normalize_persons
+from .persons import fill_departments, normalize_persons
 from .schema import AssignStatus, IntermediateSchema
 from .slots import build_slots
 from .source import (
@@ -71,12 +71,13 @@ def _pick_shift(find, patterns: list[str], weather: str, fmt: SourceFormat, issu
 
 
 def _sources(data_dir: str | Path, day: str, weather: str, fmt: SourceFormat, issues: Issues,
-             ) -> tuple[Source | None, Source | None, Source | None, Source | None, list[Source]]:
-    """(名簿, 全タスク, 組み終わったシフト, 別の天気のシフト, 希望)"""
+             ) -> tuple[Source | None, Source | None, Source | None, Source | None, list[Source], list[Source]]:
+    """(名簿, 全タスク, 組み終わったシフト, 別の天気のシフト, 希望, 部門を補うための全部の日のシフト)"""
     path = find_one(data_dir, fmt.files.workbook, "Excel", fmt, issues, required=False)
     if issues.errors:
-        return None, None, None, None, []
+        return None, None, None, None, [], []
     wishes: list[Source] = []
+    every: list[Source] = []
     if path:
         book = Book(path)
         table = lambda title: book.table(title) if title else None
@@ -87,10 +88,13 @@ def _sources(data_dir: str | Path, day: str, weather: str, fmt: SourceFormat, is
             lambda patterns, required: book.find(patterns, f"{day}のシフト", issues, required),
             fmt.sheets.shift.get(day, []), weather, fmt, issues, required=bool(fmt.wishes_in_shift))
         shift, other = (book.shift(t) if t else None for t in (title, other_title))
+        if fmt.columns["grid"].get("dept"):
+            every = [book.shift(t) for t in book.titles(
+                p.replace("{weather}", w) for ps in fmt.sheets.shift.values() for p in ps for w in fmt.weathers)]
         if fmt.wishes_in_shift:
             marked = title or other_title
             return roster, master, shift, other, (
-                [book.wishes(marked, fmt.wishes_in_shift, issues)] if marked else [])
+                [book.wishes(marked, fmt.wishes_in_shift, issues)] if marked else []), every
     else:
         roster = find_one(data_dir, fmt.files.roster, "名簿", fmt, issues)
         master = find_one(data_dir, fmt.files.tasks, "全タスク", fmt, issues)
@@ -101,7 +105,7 @@ def _sources(data_dir: str | Path, day: str, weather: str, fmt: SourceFormat, is
     if not wishes:
         issues.error("希望のファイルが1つもない。探した名前: " + "、".join(
             p.replace("{edition}", str(fmt.edition)) for p in fmt.files.wishes))
-    return roster, master, shift, other, wishes
+    return roster, master, shift, other, wishes, every or [s for s in (shift, other) if s]
 
 
 def build_schema(data_dir: str | Path, day: str, weather: str = "晴れ",
@@ -120,9 +124,10 @@ def build_schema(data_dir: str | Path, day: str, weather: str = "晴れ",
         if value not in known:
             issues.error(f"{label}の指定「{value}」が、知っているもの({'・'.join(known)})でない")
 
-    roster, master, shift, other, wishes = _sources(data_dir, day, weather, fmt, issues)
+    roster, master, shift, other, wishes, every = _sources(data_dir, day, weather, fmt, issues)
 
     people = normalize_persons(roster, fmt, issues) if roster else []
+    fill_departments(people, every, fmt, issues)
     _mark_rest_exempt(people, config.get("rest_exempt_names", []), issues)
     tasks_all = normalize_tasks(master, people, fmt, issues) if master else []
     # スコープ: 当日 × 指定天気のタスクに絞る
@@ -135,7 +140,7 @@ def build_schema(data_dir: str | Path, day: str, weather: str = "晴れ",
     availability = normalize_availability(
         wishes, people, day, fmt, issues,
         backfill_names=config.get("availability_backfill_names"), backfill_shift_csv=shift or other)
-    assignments, absences = [], 0
+    assignments, elsewhere, absences = [], [], 0
     if shift:
         assignments = normalize_assignments(shift, day, people, tasks, tasks_all, fmt, issues)
         absences = apply_shift_absences(availability, assignments, fmt.words.absent_on_day)
@@ -145,8 +150,13 @@ def build_schema(data_dir: str | Path, day: str, weather: str = "晴れ",
         assignments = []
         issues.note("組み終わったシフトがない。過去のシフトとの比較はできない")
     if other:  # 天気が違うと業務も違うので、割り当ては捨てて不在だけを使う
-        absences = apply_shift_absences(availability, normalize_assignments(
-            other, day, people, [], tasks_all, fmt, issues), fmt.words.absent_on_day)
+        elsewhere = normalize_assignments(other, day, people, [], tasks_all, fmt, issues)
+        absences = apply_shift_absences(availability, elsewhere, fmt.words.absent_on_day)
+    gone, dropped = apply_all_day_absences(
+        availability, [*assignments, *elsewhere], fmt.words.absent_all_day)
+    if gone:
+        issues.note(f"海外など({'・'.join(fmt.words.absent_all_day)})と書かれた人。終日不在とみなす",
+                    f"{gone}人" + (f"(シフトに書かれていた業務{dropped}コマは、入っていないものとする)" if dropped else ""))
 
     known = {a.person_id for a in availability}
     missing = [p for p in people if p.person_id not in known]

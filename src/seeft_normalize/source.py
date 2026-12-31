@@ -70,6 +70,7 @@ class Words(_Strict):
     standby: StrList
     absent: StrList
     absent_on_day: StrList
+    absent_all_day: StrList
     present: StrList
     late: StrList
     meal: StrList
@@ -299,7 +300,8 @@ def read_table(path: Path | Sheet, kind: str, fmt: SourceFormat,
         names.append(key or f"_{i}")
     unknown = [c for c, n in zip(header, names) if n.startswith("_") and c]
 
-    lost = [k for k in fmt.columns[kind] if k not in seen]
+    # 候補の列名がない項目は、その年にはない列
+    lost = [k for k, names in fmt.columns[kind].items() if names and k not in seen]
     for key in lost:
         label = "・".join(fmt.columns[kind][key])
         # 候補の列名と文字が似ている列を挙げる

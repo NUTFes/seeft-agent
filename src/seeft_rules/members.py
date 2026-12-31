@@ -10,7 +10,7 @@ from collections import defaultdict
 
 from seeft_eval.member_rules import (
     FLAGS, GRADES, OTHER, ROLES, departments, dept_key, matches, who_text)
-from seeft_normalize.schema import IntermediateSchema, Task
+from seeft_normalize.schema import IntermediateSchema, Task, belongs
 from seeft_normalize.source import clean, name_key
 
 COUNTS = {"以上": "min", "まで": "max", "ちょうど": "exact"}
@@ -58,12 +58,20 @@ def count_text(bound: str, n: int | None) -> str:
 
 # ---- 下書き ---------------------------------------------------------------------
 
-_SOFT = re.compile(r"できれば|なるべく|可能なら|ほしい|欲しい|任せたい|望ましい")
+_SOFT = re.compile(r"優先|できれば|なるべく|可能なら|ほしい|欲しい|任せたい|望ましい")
 _NUMBER = r"\D{0,3}?(?P<n>\d+)?"
 _FLAG_WORDS = [("車を出せる人", r"車(?:持ち)?必須"), ("検便を出した人", r"検便"), ("テントを立てられる人", r"テント立て"),
                ("新入生", r"新入生"), ("院生", r"M1・?M2")]
-_DEPT = re.compile(r"(?P<name>[^\s、,，+＋/()()。::0-9]*?)部門(?:員|担当)")
+_DEPT = re.compile(r"(?P<name>[^\s、,，+＋/()()。::0-9]*?)部門(?:員|担当|(?=で構成|のみ|だけ|を優先))")
 _ASK = re.compile(r"部門|委員長|局長|音響|[^他]局員|学年|女性|男性")
+
+
+def _abbreviated(name: str, owner: str | None, schema: IntermediateSchema) -> str | None:
+    """「国団」→ 国際団体。担当局の部門のうち、その字を順に含むものが1つだけなら、その略とみなす。"""
+    pattern = re.compile(".*".join(map(re.escape, dept_key(name))))
+    found = {dept_key(d) for p in schema.people if belongs(p.bureau, owner) for d in departments(p)
+             if pattern.match(dept_key(d))}
+    return found.pop() if len(dept_key(name)) > 1 and len(found) == 1 else None
 
 
 def draft_members(task: Task, schema: IntermediateSchema, words: dict[str, list[str]]) -> tuple[list[dict], list[str]]:
@@ -71,7 +79,7 @@ def draft_members(task: Task, schema: IntermediateSchema, words: dict[str, list[
 
     「のみ」「だけ」「全員」が続けば「だけ」、そうでなければ「1人以上」(人数があれば、その人数以上)とする。
     """
-    text = clean(task.remark_raw)
+    text = clean(task.notes)
     items, asks, used = [], [], []
 
     def add(word: str, start: int, end: int, only: bool = False) -> None:
@@ -97,7 +105,10 @@ def draft_members(task: Task, schema: IntermediateSchema, words: dict[str, list[
             inside = {k for k in {dept_key(d) for p in schema.people for d in departments(p)}
                       if len(k) > 2 and k in name_key(task.name).casefold()}
             name = inside.pop() if len(inside) == 1 else ""
-        if name and (who := words.get(dept_key(name) + "部門")):
+        who = words.get(dept_key(name) + "部門") if name else None
+        if name and not who and (full := _abbreviated(name, task.owner_bureau, schema)):
+            who = words[full + "部門"]
+        if who:
             add(who[0].removeprefix("dept:").removesuffix("部門") + "部門", m.start(), m.end(), "全員" in m["name"])
     left = "".join(" " if any(a <= i < b for a, b in used) else ch for i, ch in enumerate(text))
     if m := _ASK.search(left):

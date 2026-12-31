@@ -260,7 +260,9 @@ def world():
     s = crew(task("T1", "氷購入", "車必須"), task("T2", "国際閉店チェック", "国際団体部門員で構成"),
              task("T3", "朝ご飯", "国際団体部門員2人はほしい(できたらB4)"), task("T4", "国際団体片付け", "部門員のみ"),
              task("T5", "撮影", "SNS部門担当"), task("T6", "見送り", "局長タスク"), task("T7", "設営", "他局員：4人"),
-             task("T8", "旗", "A+新入生1人"), task("T9", "洗濯", "M1M2に任せたい"), car="A", rookie="B", dept="ABX")
+             task("T8", "旗", "A+新入生1人"), task("T9", "洗濯", "M1M2に任せたい"),
+             task("TA", "案内", None, detail_raw="国団部門で構成"), task("TB", "見回り", "黄色い服", detail_raw="国団部門を優先的に投入"),
+             task("TC", "撤収", "団体部門で構成"), car="A", rookie="B", dept="ABX")
     s.people[3].role = ["局長"]
     return s
 
@@ -306,5 +308,7 @@ def test_draft(world):
     got = {(x["業務"], x["どんな人"], x["何人"], x.get("できれば", False)) for x in items if "どんな人" in x}
     assert got == {("氷購入", "車を出せる人", "1人以上", False), ("国際閉店チェック", "国際団体部門", "だけ", False),
                    ("朝ご飯", "国際団体部門", "2人以上", True), ("国際団体片付け", "国際団体部門", "だけ", False),
-                   ("旗", "新入生", "1人以上", False), ("洗濯", "院生", "だけ", True)}
-    assert [a.split("(")[0] for a in asks] == ["撮影", "見送り"] and "名簿にいない" in asks[0]
+                   ("旗", "新入生", "1人以上", False), ("洗濯", "院生", "だけ", True),
+                   ("案内", "国際団体部門", "だけ", False), ("見回り", "国際団体部門", "1人以上", True)}
+    assert next(x for x in items if x["業務"] == "見回り")["元の文"] == "黄色い服 / 国団部門を優先的に投入"
+    assert [a.split("(")[0] for a in asks] == ["撮影", "見送り", "撤収"] and "名簿にいない" in asks[0]

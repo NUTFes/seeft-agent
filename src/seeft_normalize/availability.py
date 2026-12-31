@@ -170,6 +170,31 @@ def apply_shift_absences(availability: list[Availability], assignments,
     return changed
 
 
+def apply_all_day_absences(availability: list[Availability], assignments,
+                           words: Iterable[str]) -> tuple[int, int]:
+    """海外にいる人などを終日不在にする。(人数, 外した業務のコマ数)
+
+    食事や片付けは、全員のセルにまとめて書き込まれることがある。そのとき不在の印が消えるので、
+    1コマでも words の語があれば、残りのコマも来られないとみなし、書かれた業務は入っていないものとする。
+    """
+    words = [w for w in map(clean, words) if w]
+    gone: dict[str, str] = {}
+    for x in [*availability, *assignments]:
+        said = (None if x.available else x.reason) if isinstance(x, Availability) else (
+            x.raw if x.status == AssignStatus.unavailable else None)
+        if word := next((w for w in words if w in clean(said)), None):
+            gone.setdefault(x.person_id, word)
+    for v in availability:
+        if v.available and v.person_id in gone:
+            v.available, v.reason = False, f"終日不在: {gone[v.person_id]}"
+    dropped = 0
+    for a in assignments:
+        if a.person_id in gone and a.status != AssignStatus.unavailable:
+            dropped += a.status == AssignStatus.assigned
+            a.status, a.task_id = AssignStatus.unavailable, None
+    return len(gone), dropped
+
+
 def _backfill_from_shift(name: str, shift: pd.DataFrame) -> dict[int, tuple[bool, str | None]]:
     """希望が消失した人の availability を、シフト本体の割当から逆生成する。
 

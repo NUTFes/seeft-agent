@@ -125,7 +125,13 @@ class Task(BaseModel):
     work_place: Optional[str] = None
     meal_slots: Optional[int] = None  # 食事だけ。1人が使うコマ数(None = 全体の既定)
     remark_raw: Optional[str] = None
+    detail_raw: Optional[str] = None  # 「タスク内容」。人選の決まりが書かれていることがある
     color: Optional[str] = None  # シフト表での背景色(#RRGGBB)
+
+    @property
+    def notes(self) -> str:
+        """備考とタスク内容。人の決まりは、どちらにも書かれている。"""
+        return " / ".join(dict.fromkeys(filter(None, (self.remark_raw, self.detail_raw))))
 
     @property
     def staff_word(self) -> Optional[str]:

@@ -35,8 +35,11 @@ TASKS = [task("受付"), task("機材", owner="情報局", level="レベル3")]
 
 
 def write(folder, tasks=TASKS, roster=ROSTER, cells=None, notes=None, black=(), across=True,
-          shift="1日目_晴れ", name=FILE, extra=()):
-    """cells・notes は {(名前, 時刻): 文字}、black は (名前, 時刻) の一覧。across は人が横に並ぶ向き。"""
+          shift="1日目_晴れ", name=FILE, extra=(), depts=None):
+    """cells・notes は {(名前, 時刻): 文字}、black は (名前, 時刻) の一覧。across は人が横に並ぶ向き。
+
+    depts は {シート名: {名前: 部門}}。シフト表のほうにだけ書かれた部門。
+    """
     wb = Workbook()
     wb.active.title = "名簿"
     for r in roster:
@@ -61,6 +64,17 @@ def write(folder, tasks=TASKS, roster=ROSTER, cells=None, notes=None, black=(), 
             at(*key).fill = PatternFill("solid", fgColor="FF000000")
     for title in extra:
         wb.create_sheet(title)
+    for title, said in (depts or {}).items():
+        if title not in wb.sheetnames:
+            ws = wb.create_sheet(title)
+            ws.append([])
+            ws.append([None, "名前", *NAMES])
+            for t in TIMES:
+                ws.append([None, t])
+        ws, row = wb[title], next(i for i in range(1, 9) if wb[title].cell(i, 2).value == "名前")
+        ws.insert_rows(row + 1)
+        for i, n in enumerate(["部門", *(said.get(n) for n in NAMES)]):
+            ws.cell(row + 1, i + 2, n)
     wb.save(folder / name)
     return folder
 
@@ -129,6 +143,48 @@ def test_absence_known_beforehand_and_on_the_day(tmp_path):
     assert "当日の欠席" in warnings and "1人" in warnings
 
 
+@pytest.mark.parametrize("sign", [dict(cells={("架空 一郎", "9:00"): "おそらく飛翔"}), dict(notes={("架空 一郎", "9:00"): "参加不可: 海外実務"})])
+def test_person_abroad_is_away_all_day(tmp_path, sign):
+    """食事や片付けをまとめて書き込むと、不在の印が消える。1コマでも残っていれば終日不在とみなす。"""
+    sign.setdefault("cells", {})
+    sign["cells"] |= {("架空 一郎", "17:00"): "受付", ("架空 一郎", "18:00"): "休憩", ("架空 三郎", "9:00"): "機材"}
+    s, warnings = read(write(tmp_path, **sign))
+    assert Counter(name for name, _ in away(s)) == {"架空 一郎": 72}
+    mine = [a for a in s.assignments if a.person_id == "P001"]
+    assert {a.status.value for a in mine} == {"unavailable"} and not any(a.task_id for a in mine)
+    assert "1人(シフトに書かれていた業務1コマは" in warnings
+
+
+def test_other_absences_do_not_spread_to_the_whole_day(tmp_path):
+    s, _ = read(write(tmp_path, cells={("架空 一郎", "17:00"): "受付"}, notes={("架空 一郎", "9:00"): "参加不可: 授業"}))
+    assert away(s) == {("架空 一郎", "9:00"): "授業"}
+
+
+def test_departments_are_taken_from_the_shift_when_the_roster_has_none(tmp_path):
+    """日によって違えば、多いほう。名簿にある人は、名簿のまま。"""
+    roster = [r[:] for r in ROSTER]
+    roster[2][2], roster[3][2] = "名簿の部門", "未所属"
+    s, warnings = read(write(tmp_path, roster=roster, depts={
+        "1日目_晴れ": {"架空 一郎": "こわれた名前", "架空 二郎": "別の部門"},
+        "準備日": {"架空 一郎": "縁日, 総務・財務窓口部門", "架空 三郎": "ビンゴ"},
+        "2日目_雨": {"架空 一郎": "縁日, 総務・財務窓口部門"}}))
+    assert [p.affiliations for p in s.people] == [["縁日", "総務・財務窓口部門"], ["名簿の部門"], ["ビンゴ"], [], []]
+    assert "シフト表の部門で補った人" in warnings and "渉外局 1人、情報局 1人" in warnings
+
+
+def test_task_detail_is_read_but_a_day_name_is_not(tmp_path):
+    head = [*TASK_HEAD, "備考", "タスク内容"]
+    rows = [head, [*task("受付"), "車必須", "架空部門で構成"], [*task("機材"), "", "1日目、2日目"]]
+    wb = load_workbook(write(tmp_path) / FILE)
+    ws = wb["タスク一覧"]
+    ws.delete_rows(1, ws.max_row)
+    for r in rows:
+        ws.append(r)
+    wb.save(tmp_path / FILE)
+    s, _ = read(tmp_path)
+    assert [(t.detail_raw, t.notes) for t in s.tasks] == [("架空部門で構成", "車必須 / 架空部門で構成"), (None, "")]
+
+
 def test_file_name_with_another_day_does_not_matter(tmp_path):
     write(tmp_path, name="45th_シフト_準備日まで確認済み.xlsx", notes={("架空 一郎", "9:00"): "参加不可: 授業"})
     assert away(read(tmp_path)[0]) == {("架空 一郎", "9:00"): "授業"}
@@ -147,7 +203,7 @@ def test_weather_chooses_the_sheet(tmp_path):
 @pytest.mark.parametrize("pattern", ["1日目_{weather}", "1日目_*"])
 def test_rainy_day_takes_only_absences_from_the_sunny_sheet(tmp_path, pattern):
     """希望が CSV にある年。割り当てと当日の欠席は引き継がない。"""
-    write(tmp_path, cells={("架空 一郎", "9:00"): "受付", ("架空 一郎", "10:00"): "海外",
+    write(tmp_path, cells={("架空 一郎", "9:00"): "受付", ("架空 一郎", "10:00"): "来れない",
                            ("架空 三郎", "9:00"): "体調不良"})
     (tmp_path / "45th_シフト希望_1日目.csv").write_text(
         "\n".join(",".join(r) for r in [["名前", *TIMES], *([n, *[""] * len(TIMES)] for n in NAMES)]),
@@ -156,7 +212,7 @@ def test_rainy_day_takes_only_absences_from_the_sunny_sheet(tmp_path, pattern):
     s, warnings = read(tmp_path, weather="雨", wishes_in_shift=WishMarks(note=[], fill=""),
                        sheets=fmt.sheets.model_copy(update={"shift": {"1日目": [pattern]}}))
     assert s.assignments == [] and "不在だけを引き継ぐ" in warnings
-    assert away(s) == {("架空 一郎", "10:00"): "シフト本体: 海外"}
+    assert away(s) == {("架空 一郎", "10:00"): "シフト本体: 来れない"}
 
 
 def test_missing_sheets_are_listed_at_once(tmp_path):

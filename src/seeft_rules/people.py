@@ -187,7 +187,7 @@ def draft(schema: IntermediateSchema) -> tuple[list[dict], list[str]]:
     items, asks, words = [], [], vocabulary(schema)
     for t in schema.tasks:
         key = t.task_id if sum(x.name == t.name for x in schema.tasks) > 1 else t.name
-        rest, found = name_key(t.remark_raw or ""), []
+        rest, found = name_key(t.notes), []
         for k in sorted(keys, key=lambda k: (-len(k), k)):
             if (at := rest.find(k)) >= 0:
                 found.append((at, k))
@@ -199,9 +199,9 @@ def draft(schema: IntermediateSchema) -> tuple[list[dict], list[str]]:
                 asks.append(f"{t.name}({t.task_id}): 「{k}」は誰か({who})")
         if sure:
             items.append({"業務": key, "入れる": list(dict.fromkeys(sure)),
-                          "元の文": clean(t.remark_raw)})
+                          "元の文": clean(t.notes)})
         members, unsure = draft_members(t, schema, words)
-        items += [m | {"業務": key, "元の文": clean(t.remark_raw)} for m in members]
+        items += [m | {"業務": key, "元の文": clean(t.notes)} for m in members]
         asks += unsure
     return items, asks
 

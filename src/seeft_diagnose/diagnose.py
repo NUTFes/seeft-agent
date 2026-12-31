@@ -34,6 +34,7 @@ from seeft_eval.member_rules import blank, matches, who_text
 from seeft_eval.people_rules import PeopleRules
 from seeft_normalize.schema import IntermediateSchema, Task, belongs
 from seeft_normalize.slots import N_SLOTS, _index_to_time
+from seeft_normalize.source import clean
 
 from .capacity import ALL, Capacity, ranges
 from .fixes import apply_fixes, last_answers, load_fixes
@@ -403,6 +404,8 @@ def _habits(schema: IntermediateSchema, pasts: Iterable[IntermediateSchema]) -> 
         facts = [h.fact() + ("" if who else "。今の名簿に、その部門の人はいない") for who, hs in found for h in hs]
         if t.remark_raw:
             facts.append(f"備考: {t.remark_raw.strip()}")
+        if t.detail_raw:
+            facts.append(f"タスク内容: {clean(t.detail_raw)[:100]}")
         out.append(Finding(
             kind="habit", ask=t.owner_bureau or ALL, title=_label(t), facts=facts, task_ids=[t.task_id],
             question="これは決まりですか？決まりなら、どんな人を何人(「だけ」「1人以上」など)入れるかを教えてください。"
