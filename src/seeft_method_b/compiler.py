@@ -209,7 +209,11 @@ def _people(m: _Model, people: Placement, ctx: EvalContext, capacity: Counter[st
 
 def _solve(cp: cp_model.CpModel, models: list[_Model], extra: list[cp_model.IntVar],
            time_limit: float, seed: int, plan: HeadcountPlan) -> tuple[int, dict]:
-    """1つの cp にまとめた数コマ分を解いて plan に加える。(不足の下限, extra の値) を返す。"""
+    """食事の時間帯など、同時に決める必要のあるコマをまとめて解き、人数を plan に書き込む。
+
+    返すのは (不足の下限, extra の値)。下限は、不足の件数がこれより減らないと証明できた数。
+    extra は人数のほかに答えを知りたい変数で、今は食事を始める時刻ごとの人数。
+    """
     solver = best = None  # 最後に解いたものと、最後に解が見つかったもの
     variables = [x for m in models for row in m.counts.values() for x in row.values()] + extra
     values: dict[int, int] = {}
