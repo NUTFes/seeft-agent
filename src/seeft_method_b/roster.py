@@ -4,8 +4,9 @@
 2. 2人の予定を入れ替える、1人を外す・足す・別の業務に回す、を多数試し、
    ペナルティが減るものを採る(焼きなまし法)
 
-守ること(H1–H5・H8): 最低人数を割るタスク × コマと足りない人数は、1 の時点より増やさない。
+守ること(H1–H5・H8–H10): 最低人数を割るタスク × コマと足りない人数は、1 の時点より増やさない。
 最大人数・レベル・不在も必ず守り、食事は時間帯の中で動かすだけで、なくさない。compiler.py が証明した「これ以上は減らせない」はそのまま残る。
+person・member の決まり(H9・H10)は、1 の時点で守れているものを崩さない。
 人数は適性人数(S2)から離れることがある。休憩に回す人を作るため。
 
 1つの CP-SAT モデルにしないのは、人 × コマ × タスクの変数が23万を超え、解き切れないため。
@@ -22,13 +23,14 @@ from __future__ import annotations
 import math
 import random
 from bisect import bisect_right
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from itertools import accumulate, groupby
 
 from seeft_eval.config import load_config
 from seeft_eval.context import EvalContext
+from seeft_eval.people_rules import PeopleRules
 from seeft_eval.soft_scores import (
     REST_SLOTS, is_rest_exempt, move_rule, rest_pattern, strain)
 from seeft_normalize.schema import AssignStatus, Assignment, Constraint, IntermediateSchema, belongs
@@ -47,6 +49,7 @@ HOT, COLD = 0.01, 0.0005  # 焼きなましの温度(点)。1回の組み替え�
 def _initial(ctx: EvalContext, plan: HeadcountPlan) -> dict[tuple[str, str], str]:
     """前のコマと同じ仕事を続けられる人を残し、足りない分は稼働の少ない人から入れる。"""
     load: Counter[str] = Counter()
+    label = lambda pid, sid: plan.labels.get((pid, sid)) or ctx.people[pid].bureau
     previous: dict[str, str] = {}
     out = {}
     for sid in ctx.slots:
@@ -56,12 +59,12 @@ def _initial(ctx: EvalContext, plan: HeadcountPlan) -> dict[tuple[str, str], str
                 if (pid, sid) not in ctx.unavailable and (pid, sid) not in plan.meals}
         now: dict[str, str] = {}
         for pid, tid in previous.items():
-            key = (tid, ctx.people[pid].bureau)
+            key = (tid, label(pid, sid))
             if pid in free and need.get(key, 0) > 0:
                 now[pid] = tid
                 need[key] -= 1
         for (tid, bureau), n in sorted(need.items()):
-            spare = sorted((p for p in free - now.keys() if ctx.people[p].bureau == bureau),
+            spare = sorted((p for p in free - now.keys() if label(p, sid) == bureau),
                            key=lambda p: (load[p], p))
             now.update(dict.fromkeys(spare[:n], tid))
         load.update(now.keys())
@@ -136,6 +139,15 @@ class _Search:
                 owner[i] = c.params["owner_bureau"]
             elif c.type == "staff_opt" and c.params["n"]:
                 target[i] = (c.params["n"], c.weight)
+        self.people_rules = PeopleRules.of(ctx, self.constraints)
+        who = {p.person_id: i for i, p in enumerate(self.people)}
+        # 担当局の人でなくても、レベル3の業務に入れる (人, 業務)
+        self.guests = {(who[p], self.index[t]) for t, p in self.people_rules.exempt if t in self.index}
+        self.outsiders = {p for p, _ in self.guests}
+        for r in self.people_rules.invited:  # 人数が未定の業務には、指名された人だけを入れる
+            if r[0] in ctx.undecided and not any(
+                    c.type.startswith("staff_") and c.params["task_id"] == r[0] for c in self.constraints):
+                self.max_staff[self.index[r[0]]] = sum(t == r[0] for t, _ in self.people_rules.invited)
         # 局 × タスク → その局の人が担当局の人か
         self.own = [[belongs(b, o) for o in owner] for b in bureaus]
         total = sum(w * len(self.active[i]) for i, (_, w) in target.items()) or 1
@@ -203,6 +215,8 @@ class _Search:
                     self.count[v][s] += 1
                     self.owners[v][s] += self.own[self.bureau[p]][v]
                     self.stay[v][s] += s + 1 < self.n_slots and row[s + 1] == v
+        self._watch(at)
+        self._count_members(at)
         self.floor = [[min(self.min_staff[t], c) for c in row] for t, row in enumerate(self.count)]
 
         # 割合の分母。探索中は固定する
@@ -226,6 +240,79 @@ class _Search:
             if self.needs_rest[p]:
                 self.rest[self.state[p].blocks] += 1
         self.rest_cost = self.break_cost(self.rest)
+
+    def _watch(self, at: dict[str, int]) -> None:
+        """person の決まりを、人ごとの予定から確かめられる形にする。"""
+        who = {p.person_id: i for i, p in enumerate(self.people)}
+        self.always = defaultdict(list)  # 人 → [(業務, コマ, いなくてよいコマ数)]
+        self.any_of = defaultdict(list)  # 人 → [(業務, コマ → 出勤できる人)]
+        self.banned = defaultdict(list)  # 人 → [(コマ, 業務。すべてなら None)]
+        for a in self.people_rules.always:
+            p, t, slots = who[a.pid], self.index[a.task_id], [at[s] for s in a.slots]
+            self.always[p].append((t, slots, max(a.leave, self._missing(self.rows[p], t, slots))))
+        for r in self.people_rules.any_of:
+            here = {at[s]: [who[p] for p in r.people if (p, s) not in self.ctx.unavailable] for s in r.slots}
+            for p in r.people:
+                self.any_of[who[p]].append((self.index[r.task_id], here))
+        for (pid, sid), bans in self.people_rules.banned.items():
+            self.banned[who[pid]] += [(at[sid], self.index.get(t, -1) if t else None) for t, _ in bans]
+        self.named = {*self.always, *self.any_of, *self.banned}
+
+    def _count_members(self, at: dict[str, int]) -> None:
+        """member の決まりを、(業務, コマ) ごとに確かめられる形にする。"""
+        who = {p.person_id: i for i, p in enumerate(self.people)}
+        self.closed: dict[tuple[int, int], set[int]] = defaultdict(set)  # → 入れない人
+        self.quotas = defaultdict(list)  # → [[数える人, 下限, 上限, いまの人数]]
+        for (tid, sid), bans in self.people_rules.closed.items():
+            if tid in self.index:
+                self.closed[self.index[tid], at[sid]] |= {who[p] for people, _ in bans for p in people}
+        for q in self.people_rules.quotas:
+            if (t := self.index.get(q.task_id)) is None:
+                continue
+            people = {who[p] for p in q.who}
+            for s in (at[sid] for sid in q.slots):
+                n = sum(self.rows[p][s] == t for p in people)
+                self.quotas[t, s].append([people, min(q.low, n), max(n, len(people) if q.high is None else q.high), n])
+        self.strict = {t for t, _ in [*self.closed, *self.quotas]}  # member の決まりがある業務
+
+    def members_ok(self, moves: list[tuple[int, int, int | None, int | None]]) -> list[tuple[list, int]] | None:
+        """moves は (業務, コマ, 出る人, 入る人)。member の決まりを今より破らなければ、人数の変化を返す。"""
+        changes = []
+        for t, s, p, q in moves:
+            if q is not None and q in self.closed.get((t, s), ()):
+                return None
+            for quota in self.quotas.get((t, s), ()):
+                people, low, high, n = quota
+                if d := (q in people) - (p in people):
+                    if not low <= n + d <= high:
+                        return None
+                    changes.append((quota, d))
+        return changes
+
+    @staticmethod
+    def _missing(row: list[int], t: int, slots: list[int]) -> int:
+        return sum(row[s] != t and row[s] >= AWAY for s in slots)
+
+    def rules_ok(self, changes: list[tuple[int, list[int]]]) -> bool:
+        """予定を変えても、person の決まりを今より破らないか。"""
+        new = dict(changes)
+
+        def met(rows, t: int, s: int, people: list[int]) -> bool:
+            return any(rows(p)[s] == t for p in people) or (len(people) == 1 and rows(people[0])[s] < AWAY)
+
+        for p, row in changes:
+            if p not in self.named:
+                continue
+            if any(row[s] >= 0 if t is None else row[s] == t for s, t in self.banned.get(p, ())):
+                return False
+            if any(self._missing(row, t, slots) > most for t, slots, most in self.always.get(p, ())):
+                return False
+            for t, here in self.any_of.get(p, ()):
+                for s, people in here.items():
+                    if row[s] != self.rows[p][s] and met(self.rows.__getitem__, t, s, people) \
+                            and not met(lambda q: new.get(q) or self.rows[q], t, s, people):
+                        return False
+        return True
 
     def person(self, p: int, row: list[int]) -> _Person:
         """休憩と連続稼働の数え方は soft_scores.rest_pattern と同じ。速くするため別に書いている。"""
@@ -295,12 +382,15 @@ class _Search:
 
     # ---- 組み替え ----
 
-    def allowed(self, t: int, s: int, leaving: int, joining: int) -> bool:
-        """タスク t で局 leaving の1人が局 joining の人に代わってもよいか。"""
-        if leaving == joining or self.level[t] == 1:
+    def allowed(self, t: int, s: int, p: int, q: int) -> bool:
+        """タスク t の p が q に代わってもよいか。"""
+        if self.level[t] == 1:
             return True
+        leaving, joining = self.bureau[p], self.bureau[q]
         if self.level[t] == 3:
-            return self.own[joining][t]
+            return self.own[joining][t] or (q, t) in self.guests
+        if leaving == joining:
+            return True
         return not self.own[leaving][t] or self.own[joining][t] or self.owners[t][s] > 1
 
     def try_swap(self, p: int, q: int, a: int, b: int, limit: float) -> bool:
@@ -316,7 +406,8 @@ class _Search:
                                 for v in {*mp, *mq} - {0} for m in (mp, mq)):
                 return False
         bp, bq = self.bureau[p], self.bureau[q]
-        if bp != bq or AWAY in sp or AWAY in sq:
+        if (bp != bq or AWAY in sp or AWAY in sq or p in self.named or q in self.named
+                or p in self.outsiders or q in self.outsiders):
             for i, (x, y) in enumerate(zip(sp, sq)):
                 if x == y:
                     continue
@@ -324,10 +415,16 @@ class _Search:
                     if x != IDLE and y != IDLE:
                         return False
                     sp[i], sq[i] = y, x  # 不在は本人に残す
-                elif x >= 0 and not self.allowed(x, a + i, bp, bq):
+                elif x >= 0 and not self.allowed(x, a + i, p, q):
                     return False
-                elif y >= 0 and not self.allowed(y, a + i, bq, bp):
+                elif y >= 0 and not self.allowed(y, a + i, q, p):
                     return False
+        members = ()
+        if self.strict:
+            moves = [(v, i, *who) for i, (x, y) in enumerate(zip(sp, sq), a) if x != y
+                     for v, who in ((x, (p, q)), (y, (q, p))) if v in self.strict]
+            if (members := self.members_ok(moves)) is None:
+                return False
         np, nq = rp[:a] + sq + rp[b:], rq[:a] + sp + rq[b:]
         # 残る人数が変わるのは、区間の両端だけ
         moved: dict[tuple[int, int], int] = {}
@@ -352,6 +449,8 @@ class _Search:
                         self.owners[y][i] += self.own[bp][y] - self.own[bq][y]
         for (t, s), d in moved.items():
             self.stay[t][s] += d
+        for quota, d in members:
+            quota[3] += d
         return True
 
     def try_change(self, p: int, new: list[int], a: int, b: int, limit: float) -> bool:
@@ -374,11 +473,17 @@ class _Search:
                 if not self.open[t][s] or n >= self.max_staff[t]:
                     return False
                 if self.level[t] != 1 and not self.own[bureau][t] \
-                        and (self.level[t] == 3 or not self.owners[t][s]):
+                        and ((p, t) not in self.guests if self.level[t] == 3 else not self.owners[t][s]):
                     return False
                 delta += self.staff_cost[t][n + 1] - self.staff_cost[t][n]
         if new == row:
             return False
+        members = ()
+        if self.strict:
+            moves = [(v, s, *who) for s in range(a, b) if row[s] != new[s]
+                     for v, who in ((row[s], (p, None)), (new[s], (None, p))) if v in self.strict]
+            if (members := self.members_ok(moves)) is None:
+                return False
         touched = {(v, s) for s in range(max(0, a - 1), b) for v in (row[s], new[s]) if v >= 0}
         after = {}  # (タスク, コマ) → (人数, 次のコマにも残る人数)
         for v, s in touched:
@@ -396,6 +501,8 @@ class _Search:
             self.count[v][s], self.stay[v][s] = n, k
             if self.own[bureau][v]:
                 self.owners[v][s] += (new[s] == v) - (row[s] == v)
+        for quota, d in members:
+            quota[3] += d
         return True
 
     def put(self, p: int, a: int, b: int, t: int, limit: float) -> bool:
@@ -423,6 +530,8 @@ class _Search:
 
     def people_ok(self, changes: list[tuple[int, list[int]]], delta: float, limit: float) -> bool:
         """人ごとの値を計算し直し、合計の増加が limit 以下なら予定を書き換える。"""
+        if self.named and not self.rules_ok(changes):
+            return False
         spread, total, near = self.spread, self.total_load, self.near
         rest = None
         done: list[tuple[int, int]] = []  # 計算済みの (前の稼働, 後の稼働)

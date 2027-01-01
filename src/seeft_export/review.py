@@ -13,7 +13,7 @@ from __future__ import annotations
 import argparse
 import difflib
 import sys
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from itertools import groupby
 from pathlib import Path
@@ -23,8 +23,10 @@ from openpyxl import load_workbook
 from seeft_eval.config import load_config
 from seeft_eval.context import EvalContext
 from seeft_eval.hard_checks import build_hard_constraints, run_hard_checks
+from seeft_eval.member_rules import who_text
 from seeft_eval.report import load_pins, load_shift, save_shift
 from seeft_eval.soft_scores import is_rest_exempt, rest_pattern, run_soft_scores
+from seeft_eval.violation import Violation
 from seeft_normalize.schema import Assignment, AssignStatus, IntermediateSchema, Task
 from seeft_normalize.source import (
     Issues, Sheet, clean, load_format, match_names, name_key, pad_time, read_table, time_columns)
@@ -200,6 +202,18 @@ def find_problems(schema: IntermediateSchema, shift: list[Assignment]) -> dict[t
             out[v.type, v.task_id, slot] = Problem(task.name, f"{params['owner_bureau']}の人が1人もいない", slot=slot)
         elif v.type == "meal":
             out[v.type, v.task_id, pid] = Problem(who(pid), f"{task.name}の時間がない")
+        elif v.type == "person":
+            key, problem = _person_problem(v, params, ctx, slot, who)
+            out[key] = problem
+        elif v.type == "member":
+            who_, bound, n = who_text(params["who"]), params["bound"], len(v.cells)
+            if bound in ("all", "none"):
+                out[v.type, v.constraint_id, slot, pid] = Problem(
+                    task.name, f"{who_}{'だけの' if bound == 'all' else 'を入れない'}業務に、{who(pid)}が入っている", slot=slot)
+            else:
+                want = {"min": "{}人以上", "max": "{}人まで", "exact": "ちょうど{}人"}[bound].format(params["n"])
+                out[v.type, v.constraint_id, slot, None] = Problem(
+                    task.name, f"{who_}を{want}にする決まりに対して{n}人", abs(params["n"] - n), slot, f"{n}人")
         else:
             out[v.type, v.constraint_id, v.message] = Problem(v.type, v.message, slot=slot)
     windows = {t.task_id: set(ctx.active_slots(t)) for t in ctx.tasks.values() if t.start_time and t.end_time}
@@ -225,6 +239,23 @@ def find_problems(schema: IntermediateSchema, shift: list[Assignment]) -> dict[t
             out["break", pid] = Problem(who(pid), f"{block / HOUR:g}時間の休憩が{got}回(目安{want}回)",
                                         want - got, amount=f"{got}回", rest=True)
     return out
+
+
+def _person_problem(v: Violation, params: dict, ctx: EvalContext, slot: int | None,
+                    who: Callable[[str], str]) -> tuple[tuple, Problem]:
+    """特定の人の決まり。キーの最後は、all なら人、any なら None、none なら入れない人。"""
+    pid = v.cells[0][0] if v.cells else None
+    name = ctx.tasks[v.task_id].name if v.task_id in ctx.tasks else "仕事"
+    key = ("person", v.constraint_id, slot, pid)
+    if params["bound"] == "all":
+        minutes = len(v.cells) * 15
+        extra = f"(離れてよいのは{leave * 15}分まで)" if (leave := params.get("leave", 0)) else ""
+        order = list(ctx.slots)
+        times = "、".join(spans(at, ctx) for _, at in _runs(((), order.index(s)) for _, s in v.cells))
+        return key, Problem(name, f"入れる決まりの{who(pid)}が、{times}にいない{extra}", minutes, amount=f"{minutes}分")
+    if params["bound"] == "any":
+        return key, Problem(name, f"{'・'.join(who(p) for p in params['people'])}が1人もいない", slot=slot)
+    return key, Problem(name, f"入れない決まりの{who(pid)}が入っている", slot=slot)
 
 
 def worse_problems(was: dict[tuple, Problem], now: dict[tuple, Problem]) -> dict[tuple, Problem]:

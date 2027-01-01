@@ -13,6 +13,7 @@ from seeft_diagnose.sheet import (
 from seeft_eval.hard_checks import build_hard_constraints
 from seeft_method_b.compiler import plan_headcount
 from seeft_method_b.run import generate_shift
+from seeft_normalize.schema import Assignment, Availability, Person
 from test_diagnose import SLOTS, make_schema
 
 
@@ -209,11 +210,49 @@ def test_past_gap_is_not_asked_again_after_an_answer():
     assert diagnose(apply_fixes(s, [Fix(task_id="T", keep=True, reason="確認")]), use_past=True) == []
 
 
+def test_small_gap_is_asked_only_if_absent_people_may_have_been_counted():
+    """最低4名に3名。ふだんは聞かないが、担当局に1日中来られない人がいれば、その人も数えた人数かもしれない。"""
+    def gap(away):
+        s = make_schema(dict(task_id="T", min_staff=4))
+        s.people += [Person(person_id=p, name=p, bureau="総務局") for p in ("C", "D")]
+        s.assignments = [Assignment(person_id=p, slot_id=x, task_id="T", status="assigned") for p in ("A", "B", "C") for x in SLOTS]
+        s.availability = [Availability(person_id=p, slot_id=x, available=False) for p, n in away.items() for x in SLOTS[:n]]
+        return [f for f in diagnose(s, use_past=True) if f.kind == "past_gap"]
+    assert gap({}) == gap({"D": 71}) == []
+    found, = gap({"D": 72})
+    assert "総務局には、この日ずっと来られない人が1名いる" in found.facts[-1]
+
+
 def test_formula_like_name_stays_text(tmp_path):
     s = make_schema(dict(task_id="T", name="=1+1", min_staff=4))
     ws = load_workbook(ask(tmp_path / "q.xlsx", s))["総務局"]
     cell, = (c for c in ws["A"] if c.value == "=1+1")
     assert cell.data_type == "s"
+
+
+def test_only_the_questions_with_the_largest_effect_are_kept(tmp_path):
+    """影響の大きい順に選び、並びは元のまま。省いた数をシートに書き、答えた後は次の質問が出てくる。"""
+    s = make_schema(*[dict(task_id=f"T{n}", min_staff=n, end_time="06:15" if n < 5 else None) for n in (2, 6, 3, 4)],
+                    dict(task_id="X", name="企画の業務", min_staff=2, owner_bureau="企画局"))
+    found = diagnose(s, use_past=True)
+    every = [r.task.task_id for r in build_rows(s, found)["総務局"].rows]
+    tab = build_rows(s, found, top=2)["総務局"]
+    kept = {r.task.task_id for r in tab.rows}
+    assert set(every) == {"T2", "T3", "T4", "T6"} and kept == {"T6", "T4"} and tab.left_out == 2
+    assert [r.task.task_id for r in tab.rows] == [t for t in every if t in kept]
+    assert len(build_rows(s, found, top=2)["企画局"].rows) == 1  # 局ごとに数える
+    write_sheet(tmp_path / "q.xlsx", s, found, top=2)
+    text = [c.value for c in load_workbook(tmp_path / "q.xlsx")["総務局"]["A"]]
+    assert any("残りの2問" in str(x) for x in text)
+    fixed = apply_fixes(s, [Fix(task_id="T4", min_staff=0, reason="確認")])
+    assert "T3" in {r.task.task_id for r in build_rows(fixed, diagnose(fixed, use_past=True), top=2)["総務局"].rows}
+
+
+def test_question_about_the_whole_bureau_is_always_kept():
+    s = make_schema(*[dict(task_id=f"T{n}", min_staff=n) for n in (2, 6, 3)])
+    s.availability = [Availability(person_id="A", slot_id=SLOTS[0], available=True)]
+    rows = build_rows(s, diagnose(s, use_past=True), top=1)["総務局"].rows
+    assert len(rows) == 1 and rows[0].title.startswith("希望データがない人が")
 
 
 def test_no_findings_still_writes_a_file(tmp_path):

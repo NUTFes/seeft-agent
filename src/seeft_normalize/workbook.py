@@ -67,8 +67,7 @@ class Book:
 
     def find(self, patterns: list[str], label: str, issues: Issues, required: bool = True) -> str | None:
         """パターンに合うシートの名前。1つに決まらなければ issues に書く。"""
-        nfc = lambda s: unicodedata.normalize("NFC", s).strip()
-        found = [t for t in self.sheets if any(fnmatchcase(nfc(t), nfc(p)) for p in patterns)]
+        found = self.titles(patterns)
         if len(found) == 1:
             return found[0]
         if found:
@@ -78,6 +77,12 @@ class Book:
             issues.error(f"{self.path.name}: {label}のシートがない。探した名前: {'、'.join(patterns)}。"
                          f"あるシート: {'、'.join(self.sheets)}。名前が違うなら format.yaml の sheets に書く")
         return None
+
+    def titles(self, patterns: Iterable[str]) -> list[str]:
+        """パターンに合うシートの名前を全部。"""
+        nfc = lambda s: unicodedata.normalize("NFC", s).strip()
+        wanted = [nfc(p) for p in patterns]
+        return [t for t in self.sheets if any(fnmatchcase(nfc(t), p) for p in wanted)]
 
     def table(self, title: str) -> Sheet:
         return Sheet(f"{self.path.name} の「{title}」", sheet_rows(self.sheets[title]))

@@ -13,6 +13,8 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from seeft_eval.config import (
     BreakFairnessParams, BreakParams, FatigueParams, StintParams, WarpParams, WishParams)
 from seeft_eval.context import EvalContext
+from seeft_eval.member_rules import MemberParams, known_who
+from seeft_eval.people_rules import PersonParams
 from seeft_normalize.schema import Constraint, Hardness, IntermediateSchema, Task
 
 
@@ -60,6 +62,8 @@ PARAMS: dict[str, type[BaseModel]] = {
     "staff_opt": StaffParams,
     "level_fit": LevelFitParams,
     "meal": MealParams,
+    "person": PersonParams,
+    "member": MemberParams,
     **ROSTER_PARAMS,
 }
 HARD_ONLY = {"uniqueness", "availability", "staff_max", "level_fit", "meal"}
@@ -69,11 +73,11 @@ SOFT_ONLY = {"staff_opt", *ROSTER_PARAMS}
 def staffed_tasks(ctx: EvalContext, constraints: Iterable[Constraint]) -> list[Task]:
     """人を割り当てるタスク。休憩などの状態の語と食事は、別に扱うので含まない。
 
-    何人必要か分からないタスクは、宣言で人数が決められていない限り除く。除かないと
+    何人必要か分からないタスクは、宣言で人数か入れる人が決められていない限り除く。除かないと
     「何人でもよい」という扱いになり、必要のない人まで入ってしまう。
     """
-    decided = {c.params["task_id"] for c in constraints if c.type.startswith("staff_")
-               and "task_id" in c.params}
+    decided = {c.params["task_id"] for c in constraints if c.params.get("task_id") and (
+        c.type.startswith("staff_") or (c.type == "person" and c.params["bound"] != "none"))}
     return [t for t in ctx.tasks.values()
             if t.name not in ctx.status_words and t.task_id not in ctx.meals
             and (t.task_id not in ctx.undecided or t.task_id in decided)]
@@ -89,6 +93,7 @@ def parse_declarations(items: Iterable[dict | Constraint],
                        schema: IntermediateSchema) -> list[Constraint]:
     tasks = {t.task_id: t for t in schema.tasks}
     bureaus = schema.bureaus
+    people, terms = {p.person_id for p in schema.people}, known_who(schema)
     out: list[Constraint] = []
     errors: list[str] = []
     seen: set[str] = set()
@@ -122,6 +127,8 @@ def parse_declarations(items: Iterable[dict | Constraint],
             continue
         if getattr(params, "task_id", None) not in tasks.keys() | {None}:
             errors.append(f"{label}: task_id「{params.task_id}」は対象のタスクにない")
+        errors += [f"{label}: people「{x}」は名簿にない" for x in getattr(params, "people", []) if x not in people]
+        errors += [f"{label}: who「{x}」は使えない" for x in getattr(params, "who", []) if x not in terms]
         # タスクマスタの管轄が名簿にないときは、担当できる人がいない業務として解く。
         # 1件の書き間違いで、全体が作れなくなるのを防ぐため
         task = tasks.get(getattr(params, "task_id", None))

@@ -5,6 +5,8 @@
 「本当に必要な人数」が分からなくなるため。候補は診断の Markdown のほうにある。
 人が足りない時間は、シートの上に1回だけ書く。業務の行ごとに「28名足りない」と書くと、
 その業務だけで28名足りないように読めるため。
+質問が多いと答えてもらえないので、局ごとに、答えで変わる人数 × 時間が大きいものだけに絞れる(top)。
+省いた質問は、答えを反映して作り直した次の質問票に出てくる。
 """
 
 from __future__ import annotations
@@ -20,8 +22,10 @@ from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.worksheet.datavalidation import DataValidation
 
+from seeft_eval.member_rules import who_text, who_words
 from seeft_normalize.schema import IntermediateSchema, Task, belongs
 from seeft_normalize.source import clean, pad_time
+from seeft_rules.members import count_text, read_count, read_who, vocabulary
 
 from .capacity import ALL, Capacity
 from .diagnose import KINDS, Finding
@@ -35,10 +39,15 @@ FIELDS = {"min_staff": "最低人数", "opt_staff": "適性人数", "max_staff":
           "start_time": "開始", "end_time": "終了", "level": "入れる人", "owner_bureau": "管轄",
           "meal_slots": "食事の長さ"}
 STAFF = ("min_staff", "opt_staff", "max_staff")
-HEADER = ["業務", "確認したいこと", "今の値", ANSWER, *FIELDS.values(), MEMO, KEY]
-WIDTHS = [26, 52, 24, 18, 9, 9, 9, 8, 8, 17, 11, 11, 30, 11]
+WHO, COUNT = "どんな人", "何人"  # 暗黙の決まりの質問があるシートだけに付ける列
+HEADER = ["業務", "確認したいこと", "今の値", ANSWER, *FIELDS.values(), WHO, COUNT, MEMO, KEY]
+WIDTHS = [26, 52, 24, 18, 9, 9, 9, 8, 8, 17, 11, 11, 20, 14, 30, 11]
 MEAL_COLUMN = FIELDS["meal_slots"]  # 食事の質問があるシートだけに付ける列
+OPTIONAL = {MEAL_COLUMN: "meal_slots", WHO: "who", COUNT: "count"}  # 列 → それを使う質問の項目
+COUNT_CHOICES = ["だけ", "1人以上", "2人以上", "3人以上", "できれば1人以上"]
 MEAL_CHOICES = [15, 30, 45, 60, 90, 120]  # 選択肢(分)
+# 答えが人数に直接は響かない質問(人選、仮の人数の確認)の重み。人数を変える質問を先に聞く
+INDIRECT = 0.5
 NO_TASK = "-"   # 業務に結び付かない質問の整理番号。答えはメモに書いてもらう
 
 _FONT = "Yu Gothic"  # Excel の Windows・Mac 両方にある日本語フォント
@@ -56,6 +65,8 @@ class Row:
     shortages: list[int] = field(default_factory=list)   # 関わる不足の番号
     fields: set[str] = field(default_factory=set)
     can_ask_others: bool = False  # 他局に頼めば解消しうる
+    who: str = ""  # 「どんな人」の欄に先に書いておく候補
+    weight: float = 0  # 答えで変わりうる大きさ(人 × コマ)。絞るときに使う
 
     @property
     def text(self) -> str:
@@ -73,14 +84,25 @@ class Row:
 class Tab:
     rows: list[Row]
     shortages: list[str]  # シートの上に書く不足の説明。Row.shortages の番号は1から
+    left_out: int = 0     # 絞ったために載せていない質問の数
 
 
 def _tab_of(t: Task, bureaus: set[str]) -> str:
     return t.owner_bureau if t.owner_bureau in bureaus and not t.is_cross_bureau else ALL_TAB
 
 
-def build_rows(schema: IntermediateSchema, findings: list[Finding]) -> dict[str, Tab]:
-    """シート名(局) → 質問。行は findings の順(矛盾が先)に並べる。"""
+def _weight(f: Finding, t: Task, cap: Capacity) -> float:
+    """矛盾のほかの質問の大きさ(人 × コマ)。"""
+    if f.kind == "past_gap":
+        return f.size
+    staff = t.min_staff or t.opt_staff or (t.past_staff.seen if t.past_staff else 0) or 1
+    work = staff * (len(cap.active.get(t.task_id, ())) or 4)  # 時刻が空欄なら1時間とみなす
+    unknown = f.kind == "missing" and (not cap.active.get(t.task_id) or (t.min_staff is None and t.opt_staff is None))
+    return work * (1 if f.kind == "people" or unknown else INDIRECT)
+
+
+def build_rows(schema: IntermediateSchema, findings: list[Finding], top: int | None = None) -> dict[str, Tab]:
+    """シート名(局) → 質問。行は findings の順(矛盾が先)に並べる。top があれば、局ごとに大きいものだけを残す。"""
     cap = Capacity.of(schema)
     tasks = {t.task_id: t for t in schema.tasks}  # cap.tasks には食事が入っていない
     index = {sid: i for i, sid in enumerate(cap.slots)}
@@ -105,7 +127,8 @@ def build_rows(schema: IntermediateSchema, findings: list[Finding]) -> dict[str,
         return row
 
     def add_open(tab: str, title: str, text: str) -> None:
-        tabs[tab][f"{title}{text}"] = Row(title, texts=[text])
+        # 業務に結び付かない質問は、局全体に関わるので必ず残す
+        tabs[tab][f"{title}{text}"] = Row(title, texts=[text], weight=float("inf"))
 
     for f in findings:
         tag = f"【{KINDS[f.kind]}】"
@@ -119,6 +142,7 @@ def build_rows(schema: IntermediateSchema, findings: list[Finding]) -> dict[str,
             for tid in sorted((t for t in effect if effect[t]), key=lambda t: -effect[t]):
                 t = cap.tasks[tid]
                 row = add(t, None, ["min_staff"])
+                row.weight += effect[tid]
                 row.shortages.append(number(_tab_of(t, bureaus), f))
                 row.can_ask_others |= f.ask != ALL and t.level == 3
             if not any(effect.values()):
@@ -130,7 +154,9 @@ def build_rows(schema: IntermediateSchema, findings: list[Finding]) -> dict[str,
             for tid in f.task_ids:
                 # 質問票では「レベル」を「入れる人」の欄で答えてもらう
                 facts = [x.replace("レベルが", "入れる人(レベル)が") for x in f.facts]
-                add(tasks[tid], tag + "。".join(facts) + "。" + f.question, f.fields)
+                row = add(tasks[tid], tag + "。".join(facts) + "。" + f.question, f.fields)
+                row.weight += _weight(f, tasks[tid], cap)
+                row.who = row.who or "、".join(who_words(f.who))
         elif f.kind == "tight":
             add_open(ALL_TAB if f.ask == ALL else f.ask, f.title,
                      tag + "。".join(f.facts) + "。" + f.question)
@@ -141,7 +167,12 @@ def build_rows(schema: IntermediateSchema, findings: list[Finding]) -> dict[str,
             add_open(bureau, f"希望データがない人が{len(lost)}名いる",
                      f"【{KINDS['missing']}】{'、'.join(lost)}。このままだと、全時間帯で出勤できるとみなす。"
                      "希望を再提出してもらえますか？")
-    return {tab: Tab(list(tabs[tab].values()), shortages[tab])
+
+    def pick(rows: list[Row]) -> list[Row]:
+        kept = sorted(range(len(rows)), key=lambda i: (-rows[i].weight, i))[:top]
+        return [rows[i] for i in sorted(kept)]
+
+    return {tab: Tab(kept := pick(list(tabs[tab].values())), shortages[tab], len(tabs[tab]) - len(kept))
             for tab in sorted(tabs, key=lambda x: (x != ALL_TAB, x))}
 
 
@@ -164,7 +195,9 @@ def _describe(to: dict) -> str:
         return KEEP
     if to.get("max_staff") == 0:
         return DROP
-    return "、".join(f"{FIELDS[k]}を{_show(k, v)}に変更" for k, v in to.items())
+    member = [f"{who_text(m['who'])}: {'できれば' if m['soft'] else ''}{count_text(m['bound'], m.get('n'))}"
+              for k, m in to.items() if k == "member"]
+    return "、".join([f"{FIELDS[k]}を{_show(k, v)}に変更" for k, v in to.items() if k != "member"] + member)
 
 
 def _now(t: Task, schema: IntermediateSchema) -> str:
@@ -181,9 +214,9 @@ def _now(t: Task, schema: IntermediateSchema) -> str:
 
 
 def write_sheet(path: str | Path, schema: IntermediateSchema,
-                findings: list[Finding]) -> dict[str, int]:
-    """質問票を書き、シートごとの質問数を返す。"""
-    tabs = build_rows(schema, findings)
+                findings: list[Finding], top: int | None = None) -> dict[str, Tab]:
+    """質問票を書き、シートごとの質問を返す。"""
+    tabs = build_rows(schema, findings, top)
     owners = sorted(schema.bureaus) + sorted(cross_bureaus(schema))
     scope = schema.meta.get("scope", {})
     label = " ".join(x for x in (schema.meta.get("source"), scope.get("day"),
@@ -195,7 +228,7 @@ def write_sheet(path: str | Path, schema: IntermediateSchema,
     if not tabs:
         wb.create_sheet("質問なし")["A1"] = "確認が必要な点は見つからなかった"
     wb.save(path)
-    return {name: len(tab.rows) for name, tab in tabs.items()}
+    return tabs
 
 
 def _lines(text: str, width: int) -> int:
@@ -208,7 +241,7 @@ def _write_tab(ws, name: str, tab: Tab, schema: IntermediateSchema, label: str,
                owners: list[str]) -> None:
     rows = tab.rows
     columns = [(h, w) for h, w in zip(HEADER, WIDTHS)
-               if h != MEAL_COLUMN or any("meal_slots" in r.fields for r in rows)]
+               if h not in OPTIONAL or any(OPTIONAL[h] in r.fields for r in rows)]
     header = [h for h, _ in columns]
     ws["A1"] = f"{name} ルールの確認票" + (f"({label})" if label else "")
     ws["A1"].font = Font(name=_FONT, bold=True, size=14)
@@ -217,8 +250,13 @@ def _write_tab(ws, name: str, tab: Tab, schema: IntermediateSchema, label: str,
         "黄色は特に答えてほしい欄。空欄のところは今の値のまま。",
         "2. 人数は、今の数字に合わせず、実際に必要だと思う人数を書く。分からないときは空欄のまま、メモに書く。",
     ]
+    if WHO in header:
+        notes.append(f"3. 【{KINDS['habit']}】は、過去のシフトの偏りから見つけた候補で、決まりとは限らない。"
+                     f"決まりなら「{COUNT}」を選ぶ(「{WHO}」が違えば直す)。たまたまなら「{KEEP}」を選ぶ。")
+    if tab.left_out:
+        notes.append(f"{len(notes) + 1}. 影響の大きい{len(rows)}問に絞っている。残りの{tab.left_out}問は、必要なら次の質問票で聞く。")
     if tab.shortages:
-        notes += ["3. 矛盾の質問は、減らせたときの効果が大きい順に並んでいる。", "",
+        notes += [f"{len(notes) + 1}. 矛盾の質問は、減らせたときの効果が大きい順に並んでいる。", "",
                   "人が足りない時間(同じ時間の業務を全部合わせた不足。1つの業務での不足ではない)",
                   *(f"不足{n}: {x}" for n, x in enumerate(tab.shortages, start=1))]
     for i, text in enumerate(notes, start=2):
@@ -236,7 +274,7 @@ def _write_tab(ws, name: str, tab: Tab, schema: IntermediateSchema, label: str,
     for r, row in enumerate(rows, start=top + 1):
         text = row.text
         values = {"業務": row.title, "確認したいこと": text, "今の値": _now(row.task, schema) if row.task else "",
-                  KEY: row.task.task_id if row.task else NO_TASK}
+                  WHO: row.who or None, KEY: row.task.task_id if row.task else NO_TASK}
         for c, name in enumerate(header, start=1):
             cell = ws.cell(r, c, values.get(name))
             if name in values:
@@ -245,16 +283,17 @@ def _write_tab(ws, name: str, tab: Tab, schema: IntermediateSchema, label: str,
             cell.alignment = Alignment(wrap_text=True, vertical="top")
             if name in (FIELDS["start_time"], FIELDS["end_time"], MEAL_COLUMN):
                 cell.number_format = "@"  # 9:00 を時刻の数値に変えさせない
-            wanted = asked.get(name) in row.fields or name == (ANSWER if row.task else MEMO)
+            wanted = (asked.get(name) in row.fields or name == (ANSWER if row.task else MEMO)
+                      or (name == COUNT and "count" in row.fields))
             if wanted:
                 cell.fill = _ASK
         ws.row_dimensions[r].height = 14 * max(
-            _lines(str(values.get(name, "")), width) for name, width in columns) + 4
+            _lines(str(values.get(name) or ""), width) for name, width in columns) + 4
 
     if rows:
         for name, choices in [(ANSWER, [KEEP, CHANGE, DROP]), (FIELDS["level"], LEVELS.values()),
                               (FIELDS["owner_bureau"], owners),
-                              (MEAL_COLUMN, map(_minutes, MEAL_CHOICES))]:
+                              (MEAL_COLUMN, map(_minutes, MEAL_CHOICES)), (COUNT, COUNT_CHOICES)]:
             if name not in header:
                 continue
             dv = DataValidation(type="list", formula1=f'"{",".join(choices)}"', allow_blank=True)
@@ -350,7 +389,27 @@ def _align_staff(t: Task, given: dict) -> tuple[dict, list[str]]:
                                 for k, v in moved.items()]
 
 
-def _read_row(cells: dict, t: Task, owners: set[str], is_meal: bool) -> tuple[dict | None, list[str], list[str]]:
+def _read_member(cells: dict, words: dict[str, list[str]]) -> tuple[dict | None, list[str]]:
+    """「どんな人」「何人」の欄。「どんな人」は候補が先に書いてあるので、「何人」が空欄なら答えていないとみなす。"""
+    if not (text := clean(cells.get(COUNT))):
+        return None, []
+    count = read_count(text.removeprefix("できれば"))
+    errors = [] if count else [f"「{COUNT}」が読めない: {text}"]
+    who = []
+    for w in filter(None, map(str.strip, re.split(r"[、,・/]", clean(cells.get(WHO))))):
+        if found := read_who(w, words):
+            who += found
+        else:
+            errors.append(f"「{WHO}」に書けない語、または名簿に1人もいない部門: {w}")
+    if not who and not errors:
+        errors.append(f"「{COUNT}」があるのに、「{WHO}」が空欄")
+    if errors:
+        return None, errors
+    return dict(who=list(dict.fromkeys(who)), bound=count[0], n=count[1], soft=text.startswith("できれば")), []
+
+
+def _read_row(cells: dict, t: Task, owners: set[str], is_meal: bool,
+              words: dict[str, list[str]]) -> tuple[dict | None, list[str], list[str]]:
     """1行の回答。(変更, 合わせた人数, 誤り) を返す。未回答なら変更は None。"""
     parsers = {**dict.fromkeys(STAFF, _read_count), "start_time": _read_time,
                "end_time": _read_time, "level": _read_level, "meal_slots": _read_length,
@@ -363,6 +422,10 @@ def _read_row(cells: dict, t: Task, owners: set[str], is_meal: bool) -> tuple[di
         given[key] = parse(raw)
         if given[key] is None:
             errors.append(f"「{FIELDS[key]}」が読めない: {clean(raw)}")
+    member, wrong = _read_member(cells, words)
+    errors += wrong
+    if member and is_meal:
+        errors.append(f"食事なのに、「{COUNT}」が書かれている")
     if "meal_slots" in given and not is_meal:
         errors.append(f"食事ではない業務なのに、「{MEAL_COLUMN}」が書かれている")
     answer = clean(cells.get(ANSWER))
@@ -371,10 +434,10 @@ def _read_row(cells: dict, t: Task, owners: set[str], is_meal: bool) -> tuple[di
     if errors:
         return None, [], errors
     if answer in (KEEP, DROP):
-        if given:
+        if given or member:
             return None, [], [f"「{answer}」なのに、右の欄にも書かれている"]
         return ({} if answer == KEEP else dict.fromkeys(STAFF, 0)), [], []
-    if not given:
+    if not given and not member:
         return None, [], ["「変える」なのに、変える値が書かれていない"] if answer else []
     changes, moved = _align_staff(t, given)
     staff = [x for k in STAFF if (x := changes.get(k, getattr(t, k))) is not None]
@@ -383,13 +446,13 @@ def _read_row(cells: dict, t: Task, owners: set[str], is_meal: bool) -> tuple[di
     start, end = (changes.get(k, getattr(t, k)) for k in ("start_time", "end_time"))
     if {"start_time", "end_time"} & given.keys() and start and end and start >= end:
         errors.append(f"終了({end})が開始({start})以前")
-    return changes, moved, errors
+    return changes | ({"member": member} if member else {}), moved, errors
 
 
 def read_answers(paths, schema: IntermediateSchema) -> Answers:
     """記入済みの質問票を読む。誤りは全部集めてから AnswerError で知らせる。"""
     tasks = {t.task_id: t for t in schema.tasks}
-    owners = schema.bureaus | cross_bureaus(schema)
+    owners, words = schema.bureaus | cross_bureaus(schema), vocabulary(schema)
     fixes: dict[str, Fix] = {}
     asked: dict[str, str] = {}
     adjusted, notes, errors = [], [], []
@@ -408,7 +471,7 @@ def read_answers(paths, schema: IntermediateSchema) -> Answers:
                 continue
             found = True
             header = [clean(c) for c in table[top]]
-            if lost := [h for h in HEADER if clean(h) not in header and h != MEAL_COLUMN]:
+            if lost := [h for h in HEADER if clean(h) not in header and h not in OPTIONAL]:
                 errors.append(f"{path.name}「{ws.title}」: 列がない: {'、'.join(lost)}")
                 continue
             for n, values in enumerate(table[top + 1:], start=top + 2):
@@ -427,7 +490,7 @@ def read_answers(paths, schema: IntermediateSchema) -> Answers:
                     errors.append(f"{where}: 業務「{name}」と{KEY}「{key}」が、このデータの業務と合わない")
                     continue
                 asked.setdefault(key, ws.title)
-                changes, moved, wrong = _read_row(cells, t, owners, schema.is_meal(t))
+                changes, moved, wrong = _read_row(cells, t, owners, schema.is_meal(t), words)
                 errors += [f"{where}({name}): {w}" for w in wrong]
                 if memo:
                     notes.append(f"{ws.title}「{name}」: {memo}")

@@ -54,6 +54,16 @@ def test_one_person_cannot_cover_two_tasks():
     assert len(placed) <= 3
 
 
+def test_shortage_is_shared_instead_of_emptying_one_task():
+    """30人必要なところに24人。件数だけなら、大きい業務だけを14人にするのが最小。"""
+    s = make_schema(dict(task_id="big", min_staff=20), *[dict(task_id=t, min_staff=5) for t in "TU"])
+    s.people = [Person(person_id=f"P{i}", name=f"P{i}", bureau="総務局") for i in range(24)]
+    shift, plan = generate_shift(s, steps=2000)
+    assert Counter(a.task_id for a in shift if a.task_id) == {"big": 16, "T": 4, "U": 4}
+    assert plan.fewest == 1 and plan.shortages == plan.shortage_bound == 3
+    assert run_hard_checks(s, shift).far_short == [0, 0]
+
+
 def test_absence_is_respected_even_if_not_declared():
     schema = make_schema(dict(task_id="T", opt_staff=3), away="A")
     declared = [d for d in default_declarations(schema) if d.type != "availability"]
@@ -143,12 +153,13 @@ def test_solves_synthetic_day_without_violation(seed):
 def test_44th_day1_minimum_shortage(schema):
     """44th の条件では、最低人数を割るタスク × コマを54より減らせない(証明済みの下限)。
 
-    食事を入れなければ52。食事を優先するため、8時台に2件増える。"""
+    ただし54にすると、44件が最低人数の半分に届かない。半分に届かないものをなくすと172になる。"""
     shift, plan = generate_shift(schema, steps=100_000)
     r = evaluate(schema, shift)
-    assert plan.shortages == plan.shortage_bound == 54
-    assert Counter(r.hard.counts) == {"uniqueness": 0, "availability": 0, "staff_min": 54,
-                                      "staff_max": 0, "level_fit": 0, "meal": 0}
+    assert plan.fewest == 54 and plan.shortages == plan.shortage_bound == 172
+    assert r.hard.far_short == [0, 74]
+    assert Counter(r.hard.counts) == {"uniqueness": 0, "availability": 0, "staff_min": 172,
+                                      "staff_max": 0, "level_fit": 0, "meal": 0, "person": 0, "member": 0}
     assert r.hard.assigned_outside_window == r.hard.assigned_out_of_scope == 0
 
 
@@ -284,7 +295,7 @@ def test_rest_summary_counts_people_without_rest():
 def test_44th_day1_rearranged(schema):
     shift, _ = generate_shift(schema, steps=300_000)
     r = evaluate(schema, shift)
-    assert r.hard.counts["staff_min"] == r.hard.total == 54  # 休憩のために最低人数を割らない
+    assert r.hard.counts["staff_min"] == r.hard.total == 172  # 休憩のために最低人数を割らない
     assert r.soft.score > 75
 
 
@@ -321,10 +332,11 @@ def test_meal_comes_before_minimum_staff():
     constraints = default_declarations(schema)
     shift, plan = generate_shift(schema, steps=3000)
     hard = run_hard_checks(schema, shift)
-    # 2人が同時に食べれば、止まるのは2コマで済む
-    assert plan.shortages == plan.shortage_bound == hard.total == hard.counts["staff_min"] == 2
+    # 2人が同時に食べれば不足は2コマで済むが、誰もいなくなる。交代で食べて、いつも1人は残す
+    assert plan.shortages == plan.shortage_bound == hard.total == hard.counts["staff_min"] == 4
+    assert plan.fewest == 2 and hard.far_short == [0, 4]
     more, where = shortages_by_meals(schema, constraints, plan)
-    assert more == 2 and len(where) == 1 and where[0].startswith("T(")
+    assert more == 4 and len(where) == 1 and where[0].startswith("T(")
 
 
 def test_absent_person_does_not_eat():
@@ -341,6 +353,13 @@ def test_meals_in_overlapping_windows_do_not_collide():
     eaten = Counter((a.person_id, a.task_id) for a in shift if a.task_id)
     assert eaten == {(p, t): 2 for p in "ABX" for t in "MN"}
     assert plan.shortage_bound <= plan.shortages
+
+
+def test_shortages_in_overlapping_meal_windows_are_counted_once():
+    schema = make_schema(meal(), {**meal(), "task_id": "N", "name": "昼食"},
+                         dict(task_id="T", min_staff=2, end_time="07:00"))
+    plan = plan_headcount(schema, default_declarations(schema))
+    assert 0 < plan.fewest <= plan.shortages <= 4  # 4コマしかない
 
 
 @pytest.mark.parametrize("seed", range(2))

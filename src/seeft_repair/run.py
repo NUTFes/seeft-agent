@@ -33,6 +33,8 @@ def _by_hand(key: tuple, pinned: set[tuple[str, str]], ctx: EvalContext) -> bool
         return (rest[0], order[rest[1]]) in pinned
     if kind == "level_fit" and len(rest) == 3:
         return (rest[1], order[rest[2]]) in pinned
+    if kind in ("person", "member"):  # 人数の決まり(pid がない)は、ほかの人を動かせば守れることがある
+        return rest[2] is not None and any((rest[2], sid) in pinned for sid in order)
     if kind == "outside":
         return (rest[1], rest[2]) in pinned
     if kind == "staff_max":

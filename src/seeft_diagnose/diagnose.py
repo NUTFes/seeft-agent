@@ -1,13 +1,15 @@
 """ルールの診断。見つけた点を、担当者に聞く質問の形で返す。
 
     uv run python -m seeft_diagnose.diagnose 中間スキーマJSON
-        [--sheet 質問票.xlsx] [--answers 記入済み.xlsx ...] [--fixes 修正JSON] [--past]
+        [--sheet 質問票.xlsx] [--answers 記入済み.xlsx ...] [--fixes 修正JSON] [--past] [--habits [過去の中間スキーマJSON ...]]
         [--out 診断.md] [--save-schema 反映後のJSON]
 
 種類
 - contradiction 矛盾:   誰がどう組んでも最低人数を満たせない。計算で証明できる
 - missing       記入漏れ: 判定に必要な値がない、または値どうしが食い違う
+- people        人の決まり: 誰を入れるかの決まり(特定の人、部門・車など)が、不在や別の決まりとぶつかる
 - tight         余裕なし: 満たせるが、ほぼ全員が働き続けるので休憩を取れない
+- habit         暗黙の決まり: 過去のシフトで、入った人が特定の部門や資格に偏っている(--habits のときだけ)
 - past_gap      実績との差: 過去の実際の配置が最低人数を大きく下回る(--past のときだけ)
 
 見つけられないもの: 矛盾のない誤り。3人で足りる業務に「8人」とあっても、人が余っていれば
@@ -19,24 +21,30 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from collections import defaultdict
+from collections import Counter, defaultdict
+from collections.abc import Iterable
 from pathlib import Path
 from statistics import median
 
 from pydantic import BaseModel, Field
 
 from seeft_eval.context import EvalContext
-from seeft_normalize.schema import IntermediateSchema, Task
+from seeft_eval.config import load_config
+from seeft_eval.member_rules import blank, matches, who_text
+from seeft_eval.people_rules import PeopleRules
+from seeft_normalize.schema import IntermediateSchema, Task, belongs
 from seeft_normalize.slots import N_SLOTS, _index_to_time
+from seeft_normalize.source import clean
 
 from .capacity import ALL, Capacity, ranges
 from .fixes import apply_fixes, last_answers, load_fixes
+from .habits import collect_habits
 
 TIGHT_RATIO = 0.9   # 出勤可能な人の9割以上が必要なら「余裕なし」
 TIGHT_SLOTS = 8     # それが2時間以上続くとき
 MEAL_WINDOW = 12    # 食事の時間帯が3時間を超えたら、書き間違いを疑う
 PAST_RATIO = 0.7    # 過去の配置の中央値が、最低人数の7割以下なら聞く
-KINDS = {"contradiction": "矛盾", "missing": "記入漏れ", "tight": "余裕なし",
+KINDS = {"contradiction": "矛盾", "missing": "記入漏れ", "people": "人の決まり", "habit": "暗黙の決まり?", "tight": "余裕なし",
          "past_gap": "実績との差"}
 
 
@@ -51,6 +59,7 @@ class Finding(BaseModel):
     slots: list[str] = Field(default_factory=list)
     fields: list[str] = Field(default_factory=list)  # 答えてほしい Task の項目
     shortage: str = ""        # 矛盾だけ。いつ・誰が・何名足りないかを1文で書いたもの
+    who: list[str] = Field(default_factory=list)  # 暗黙の決まりだけ。どんな人か(member_rules.py の条件)
     size: int = 0             # 並べ替え用。矛盾では不足の合計(人 × コマ)
 
 
@@ -243,6 +252,102 @@ def _missing(schema: IntermediateSchema, cap: Capacity) -> list[Finding]:
     return out
 
 
+def _people(schema: IntermediateSchema) -> list[Finding]:
+    """誰を入れるかの決まりのうち、そのままでは守れないものと、例外として扱うもの。"""
+    ctx = EvalContext(schema, [])
+    rules, index = PeopleRules.of(ctx, schema.constraints), {s: i for i, s in enumerate(ctx.slots)}
+    who = lambda pid: f"{ctx.people[pid].name}({ctx.people[pid].bureau})"
+    facts: dict[str, list[str]] = defaultdict(list)
+
+    def when(slots: Iterable[str]) -> str:
+        at = {index[s] for s in slots}
+        return "、".join(_span(r) for r in ranges([i in at for i in range(len(index))]))
+
+    for n, a in enumerate(rules.always):
+        if a.absent:
+            facts[a.task_id].append(f"{who(a.pid)}を入れる決まりだが、{when(a.absent)}は不在"
+                                    + ("" if a.slots else "で、一度も入れない"))
+        if banned := [s for s in a.slots if not rules.may_join(a.pid, s, a.task_id)]:
+            facts[a.task_id].append(f"{who(a.pid)}を入れる決まりと、入れない決まりの両方がある({when(banned)})")
+        for b in rules.always[n + 1:]:
+            both = set(a.slots) & set(b.slots) if a.pid == b.pid and a.task_id != b.task_id else set()
+            if len(both) > a.leave + b.leave:
+                for x, y in ((a, b), (b, a)):
+                    facts[x.task_id].append(f"{who(a.pid)}は、{when(both)}に「{ctx.tasks[y.task_id].name}」にも入る決まりがある")
+    for r in rules.any_of:
+        if r.absent:
+            facts[r.task_id].append(f"{'・'.join(map(who, r.people))}のだれかを入れる決まりだが、{when(r.absent)}は全員不在")
+    named = Counter((a.task_id, s) for a in rules.always if not a.leave for s in a.slots)
+    for tid in sorted({t for t, _ in named}):
+        most, n = ctx.tasks[tid].max_staff, max(k for (t, _), k in named.items() if t == tid)
+        if most is not None and n > most:
+            facts[tid].append(f"最大{most}名に対し、入れる決まりの人が{n}名いる")
+    for tid, pid in sorted(rules.invited):
+        t = ctx.tasks[tid]
+        if t.level == 3 and t.owner_bureau and not t.is_cross_bureau and not belongs(ctx.people[pid].bureau, t.owner_bureau):
+            facts[tid].append(f"{t.owner_bureau}の人だけの業務だが、{who(pid)}が指名されている。例外として入れる")
+    _members(ctx, rules, facts, when)
+    answers = last_answers(schema)
+    return [Finding(kind="people", ask=ctx.tasks[tid].owner_bureau or ALL, title=_label(ctx.tasks[tid]),
+                    facts=list(dict.fromkeys(xs)), task_ids=[tid], size=len(xs),
+                    question="このままでよければ「今のままでよい」と答えてください。違えば、誰をいつ入れるかをメモに書いてください。")
+            for tid, xs in facts.items() if answers.get(tid) != {}]
+
+
+def _members(ctx: EvalContext, rules: PeopleRules, facts: dict[str, list[str]], when) -> None:
+    """部門・車などの決まりについて、facts(業務 → 分かったこと)に足す。"""
+    long = load_config().fatigue.max_consecutive_slots
+    elsewhere = defaultdict(dict)  # (人, コマ) → 指名されている業務
+    for a in rules.always:
+        if a.rule.hardness == "hard":
+            for s in a.slots:
+                elsewhere[a.pid, s][a.task_id] = None
+
+    def can(pid: str, tid: str, sid: str) -> bool:
+        t = ctx.tasks[tid]
+        return (pid, sid) not in ctx.unavailable and not elsewhere[pid, sid].keys() - {tid} and rules.may_join(pid, sid, tid) and (
+            t.level != 3 or not t.owner_bureau or t.is_cross_bureau or belongs(ctx.people[pid].bureau, t.owner_bureau)
+            or (tid, pid) in rules.exempt)
+
+    def lacking(c, slots: Iterable[str], need: int, people: Iterable[str], rule: str) -> None:
+        t = ctx.tasks[c.params["task_id"]]
+        have = {s: sum(can(p, t.task_id, s) for p in people) for s in slots}
+        if short := [s for s, n in have.items() if n < need]:
+            busy = {(p, x) for p in people if matches(ctx.people[p], c.params["who"], t.owner_bureau)
+                    for s in short for x in elsewhere[p, s].keys() - {t.task_id}}
+            unknown = sum(blank(p, c.params["who"]) for p in ctx.people.values())
+            facts[t.task_id].append(
+                f"{rule}だが、入れるのは最少{min(have.values())}人({when(short)})"
+                + "".join(f"。{ctx.people[p].name}({ctx.people[p].bureau})は、同じ時間に「{ctx.tasks[x].name}」に指名されている"
+                          for p, x in sorted(busy))
+                + (f"。名簿の欄が空欄で、当てはまるか分からない人が{unknown}人いる" if unknown else ""))
+        elif len(tight := [s for s, n in have.items() if n == need]) > long:
+            facts[t.task_id].append(f"{rule}で、入れる人がちょうど{need}人しかいない({when(tight)})。その間は休憩を取れない")
+
+    for q in rules.quotas:
+        t, who = ctx.tasks[q.task_id], who_text(q.rule.params["who"])
+        if q.low and q.rule.hardness == "hard":
+            lacking(q.rule, q.slots, q.low, q.who, f"{who}を{q.low}人以上入れる決まり")
+            if t.max_staff is not None and q.low > t.max_staff:
+                facts[t.task_id].append(f"最大{t.max_staff}名に対し、{who}を{q.low}人以上入れる決まりがある")
+    only: dict[str, list[str]] = defaultdict(list)
+    rule = {}
+    for (tid, sid), bans in rules.closed.items():
+        for _, c in bans:
+            only[c.constraint_id].append(sid)
+            rule[c.constraint_id] = c
+    for cid, slots in only.items():
+        c, t = rule[cid], ctx.tasks[rule[cid].params["task_id"]]
+        who = who_text(c.params["who"])
+        if t.min_staff:
+            lacking(c, slots, t.min_staff, ctx.people,
+                    f"{who}{'だけにする' if c.params['bound'] == 'all' else 'を入れない'}決まりで、最低{t.min_staff}名")
+        guests = sum(tid == t.task_id and pid in ctx.people and not belongs(ctx.people[pid].bureau, t.owner_bureau)
+                     for tid, pid in rules.exempt - rules.invited)
+        if c.params["bound"] == "all" and guests and t.level == 3 and t.owner_bureau and not t.is_cross_bureau:
+            facts[t.task_id].append(f"{t.owner_bureau}の人だけの業務だが、{who}の決まりに合うほかの局の人が{guests}人いる。例外として入れる")
+
+
 def _tight(cap: Capacity) -> list[Finding]:
     out = []
     for group, have in cap.have.items():
@@ -268,17 +373,25 @@ def _past_gaps(schema: IntermediateSchema, cap: Capacity) -> list[Finding]:
     ctx = EvalContext(schema, schema.assignments)
     out = []
     answers = last_answers(schema)
+    here = {pid for pid in ctx.people for sid in ctx.slots if (pid, sid) not in ctx.unavailable}
+    away = [p.bureau for pid, p in ctx.people.items() if pid not in here]
     for tid, t in cap.tasks.items():
         # 回答をもらった業務は、過去と違っていても聞き直さない
         if not t.min_staff or not cap.active[tid] or tid in answers:
             continue
         actual = [len(ctx.members.get((tid, cap.slots[i]), ())) for i in sorted(cap.active[tid])]
         mid = median(actual)
-        if mid > PAST_RATIO * t.min_staff:
+        # 海外などで1日中来られない人も数えて、人数を決めた業務があった。不足がその人数以内なら、それを疑う
+        absent = sum(belongs(b, t.owner_bureau) for b in away)
+        counted = any(actual) and absent >= t.min_staff - mid > 0
+        if mid > PAST_RATIO * t.min_staff and not counted:
             continue
         facts = (["過去のシフトでは、1日を通して誰も入っていない"] if not any(actual) else
                  [f"最低{t.min_staff}名に対し、過去のシフトの中央値は{mid:g}名"
                   f"(最少{min(actual)}名・最多{max(actual)}名)"])
+        if counted:
+            facts.append(f"{t.owner_bureau}には、この日ずっと来られない人が{absent}名いる。"
+                         "その人も数えて決めた人数かもしれない")
         out.append(Finding(
             kind="past_gap", ask=t.owner_bureau or ALL, title=_label(t), facts=facts,
             question="この業務は今も必要ですか？名簿外の人が担当していますか？" if not any(actual)
@@ -287,10 +400,34 @@ def _past_gaps(schema: IntermediateSchema, cap: Capacity) -> list[Finding]:
     return out
 
 
-def diagnose(schema: IntermediateSchema, use_past: bool = False) -> list[Finding]:
-    """use_past=False なら、schema.assignments(過去のシフト)は見ない。"""
+def _habits(schema: IntermediateSchema, pasts: Iterable[IntermediateSchema]) -> list[Finding]:
+    """過去のシフトの人選の偏り。決まりとは限らないので、だけ・何人以上・偶然のどれかを聞く。"""
+    answers = last_answers(schema)
+    ruled = {c.params["task_id"] for c in schema.constraints if c.type == "member"}
+    out = []
+    for t, found in collect_habits(schema, pasts):
+        # 決まりを書いた業務、確認済みの業務、やらない業務は聞かない
+        if t.task_id in ruled or answers.get(t.task_id) == {} or t.max_staff == 0:
+            continue
+        facts = [h.fact() + ("" if who else "。今の名簿に、その部門の人はいない") for who, hs in found for h in hs]
+        if t.remark_raw:
+            facts.append(f"備考: {t.remark_raw.strip()}")
+        if t.detail_raw:
+            facts.append(f"タスク内容: {clean(t.detail_raw)[:100]}")
+        out.append(Finding(
+            kind="habit", ask=t.owner_bureau or ALL, title=_label(t), facts=facts, task_ids=[t.task_id],
+            question="これは決まりですか？決まりなら、どんな人を何人(「だけ」「1人以上」など)入れるかを教えてください。"
+                     "たまたまなら「今のままでよい」と答えてください。",
+            who=found[0][0], fields=["who", "count"], size=len(found[0][1])))
+    return out
+
+
+def diagnose(schema: IntermediateSchema, use_past: bool = False,
+             habits: Iterable[IntermediateSchema] = ()) -> list[Finding]:
+    """use_past=False なら、schema.assignments(過去のシフト)は見ない。habits は、人選の偏りを調べる過去のシフト。"""
     cap = Capacity.of(schema)
-    found = _contradictions(cap) + _missing(schema, cap) + _tight(cap)
+    found = _contradictions(cap) + _missing(schema, cap) + _people(schema) + _tight(cap)
+    found += _habits(schema, habits)
     if use_past:
         found += _past_gaps(schema, cap)
     order = list(KINDS)
@@ -303,7 +440,7 @@ def to_markdown(findings: list[Finding]) -> str:
     lines = ["# ルールの確認票", "",
              " / ".join(f"{KINDS[k]} {n}件" for k, n in count.items() if n) or "問題は見つからなかった"]
     if not count["contradiction"]:
-        lines += ["", "食事の時間を考えなければ、最低人数は、出勤できる人数の範囲ですべて満たせる。"]
+        lines += ["", "食事の時間と、誰を入れるかの決まりを考えなければ、最低人数は、出勤できる人数の範囲ですべて満たせる。"]
     by_ask = defaultdict(list)
     for f in findings:
         by_ask[f.ask].append(f)
@@ -323,15 +460,21 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("schema", help="正規化レイヤーが出力した中間スキーマ JSON")
     ap.add_argument("--sheet", help="局ごとの記入欄が付いた質問票(.xlsx)の出力先")
+    ap.add_argument("--top", type=int, default=10, metavar="N",
+                    help="質問票に載せる、局ごとの質問の数。影響の大きいものから選ぶ。0 なら全部(既定は10)")
     ap.add_argument("--answers", nargs="+", default=[], metavar="XLSX",
                     help="記入済みの質問票。局ごとに別々のファイルで返ってきてもよい")
     ap.add_argument("--fixes", help="委員の回答を反映する修正 JSON")
     ap.add_argument("--past", action="store_true",
                     help="中間スキーマに入っている過去のシフトとも比べる")
+    ap.add_argument("--habits", nargs="*", metavar="JSON",
+                    help="過去のシフトから、書かれていない人選の決まりの候補を探す。別の年や日の中間スキーマも渡せる")
     ap.add_argument("--out", help="確認票(Markdown)の出力先。省略時は画面に出す")
     ap.add_argument("--save-schema", help="修正を反映した中間スキーマの出力先")
     args = ap.parse_args()
 
+    if args.top < 0:
+        ap.error("--top は0以上にする")
     schema = IntermediateSchema.model_validate_json(Path(args.schema).read_text(encoding="utf-8"))
     if args.fixes:
         schema = apply_fixes(schema, load_fixes(args.fixes))
@@ -346,11 +489,20 @@ def main() -> None:
         print(got.summary())
     if args.past and not schema.assignments:
         ap.error("中間スキーマに過去のシフトが入っていないので、--past は使えない")
-    findings = diagnose(schema, use_past=args.past)
+    pasts = []
+    if args.habits is not None:
+        pasts = ([schema] if schema.assignments else []) + [
+            IntermediateSchema.model_validate_json(Path(p).read_text(encoding="utf-8")) for p in args.habits]
+        if not any(p.assignments for p in pasts):
+            ap.error("過去のシフトがないので、--habits で調べられない。シフトの入った中間スキーマを渡す")
+    findings = diagnose(schema, use_past=args.past, habits=pasts)
     text = to_markdown(findings)
     if args.sheet:
-        counts = write_sheet(args.sheet, schema, findings)
-        print(f"✓ wrote {args.sheet}\n  " + "、".join(f"{k} {n}問" for k, n in counts.items()))
+        tabs = write_sheet(args.sheet, schema, findings, args.top or None)
+        print(f"✓ wrote {args.sheet}\n  " + "、".join(
+            f"{k} {len(t.rows)}問" + (f"(ほか{t.left_out}問)" if t.left_out else "") for k, t in tabs.items()))
+        if any(t.left_out for t in tabs.values()) and not args.out:
+            print("  省いた質問は、--out を付けると全部見られる")
     if args.out:
         Path(args.out).write_text(text, encoding="utf-8")
         print(f"✓ wrote {args.out}\n  {text.splitlines()[2]}")

@@ -175,6 +175,8 @@ def normalize_tasks(tasks_csv: Path, people, fmt: SourceFormat, issues: Issues) 
             meet_place=text("meet_place"),
             work_place=text("work_place"),
             remark_raw=text("remark"),
+            # 「2日目」のように日だけを書いた欄は、内容とみなさない
+            detail_raw=(d := text("detail")) and (None if set(re.split(r"[、,，]\s*", clean(d))) <= set(days) else d),
             color=read("color", _color),
         )
         tasks += [task.model_copy(update={"day": days.get(d)}) for d in dict.fromkeys(written) or [None]]
@@ -193,7 +195,7 @@ def tasks_of(tasks: list[Task], day: str, weather: str, issues: Issues) -> list[
         if not t.day and clean(t.name) in dated:
             issues.note("日付が空欄の業務。同じ名前でこの日の業務があるので使わない", t.name)
             continue
-        same = t.model_dump_json(exclude={"task_id", "day", "weather", "color"})
+        same = t.model_dump_json(exclude={"task_id", "day", "weather", "color", "detail_raw"})
         if same in out:
             issues.note("同じ内容の業務が2行ある。1つにまとめる", t.name)
             continue

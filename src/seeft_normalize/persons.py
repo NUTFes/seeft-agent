@@ -123,6 +123,35 @@ def _parse_roles(remark, dept_role_tokens: list[str], roles_re: re.Pattern,
     return out
 
 
+def fill_departments(people: list[Person], sheets: list, fmt: SourceFormat, issues: Issues) -> None:
+    """名簿で部門が空欄か「未所属」の人を、シフト表の部門で補う。
+
+    日によって書き方が違う人は、いちばん多くのシートにある書き方にする(一括置換で壊れたシートがあるため)。
+    """
+    if not fmt.columns["grid"].get("dept"):
+        return
+    said: dict[str, Counter] = {}
+    for sheet in sheets:
+        df = read_table(sheet, "grid", fmt, Issues())  # 問題は、その日のシフトの読み込みで報告する
+        if df is None or "dept" not in df:
+            continue
+        for name, dept in zip(df["name"], df["dept"]):
+            if clean(dept):
+                said.setdefault(name_key(name), Counter())[clean(dept)] += 1
+    roles_re = role_pattern({b for p in people for b in split_bureaus(p.bureau)})
+    filled = Counter()
+    for p in people:
+        if clean(p.dept_raw) not in ("", "未所属") or not (found := said.get(name_key(p.name))):
+            continue
+        p.dept_raw = found.most_common(1)[0][0]
+        # シフト表では「、」だけで区切る。「総務・財務・情報窓口部門」のような名前があるため
+        p.affiliations = [d for x in re.split(r"[、,，]", p.dept_raw)
+                          if (d := x.strip()) and not _parse_role_token(d, roles_re)]
+        filled[p.bureau] += 1
+    for bureau, n in filled.items():
+        issues.note("名簿に部門がなく、シフト表の部門で補った人", f"{bureau} {n}人")
+
+
 def _text(v) -> str | None:
     return (str(v).strip() or None) if pd.notna(v) else None
 

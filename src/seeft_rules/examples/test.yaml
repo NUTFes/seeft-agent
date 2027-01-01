@@ -1,0 +1,117 @@
+# 本番用の例文。実力を測るためだけに使う。プロンプトに載せたり、これを見てプロンプトを直したりしない。
+# 書き方は dev.yaml と同じ。
+
+# ---- 人数
+- {id: t01, kind: 人数, task: T18, text: 3人以上, rules: [{type: staff, task_id: T18, bound: min, n: 3}]}
+- {id: t02, kind: 人数, task: T16, text: ２名以内で, rules: [{type: staff, task_id: T16, bound: max, n: 2}]}
+- {id: t03, kind: 人数, task: T08, text: 計15人になるように, rules: [{type: staff, task_id: T08, bound: exact, n: 15}]}
+- {id: t04, kind: 人数, task: T06, text: 7人いれば回ります。8人いると助かる,
+   rules: [{type: staff, task_id: T06, bound: min, n: 7}, {type: staff, task_id: T06, bound: opt, n: 8}]}
+- {id: t05, kind: 人数, task: T05, text: 去年6人で足りなかったので今年は最低8人で, rules: [{type: staff, task_id: T05, bound: min, n: 8}], note: 去年の6人を拾わない}
+- {id: t06, kind: 人数, text: 縁日の運営は9人を超えないようにしてください, rules: [{type: staff, task_id: T06, bound: max, n: 9}]}
+- {id: t07, kind: 人数, text: 受付とごみ回収はどちらも3人は確保,
+   rules: [{type: staff, task_id: T01, bound: min, n: 3}, {type: staff, task_id: T18, bound: min, n: 3}]}
+- {id: t08, kind: 人数, task: T12, text: 五人, rules: [{type: staff, task_id: T12, bound: stated, n: 5}]}
+- {id: t09, kind: 人数, task: T10, text: 気合いで, ask: true, note: 何人か分からない,
+   also: [{}]}
+- {id: t10, kind: 人数, text: クイズ大会は10人未満だと回らない, rules: [{type: staff, task_id: T09, bound: min, n: 10}]}
+# ---- 時間帯
+- {id: t11, kind: 時間帯, task: T03, text: "ピークと思われる時間のみ10人（両日11:00-13:00，2日目14:00-15:00）",
+   rules: [{type: staff, task_id: T03, bound: stated, n: 10, start: "11:00", end: "13:00"}], note: 舞台は1日目なので、2日目の分は使わない}
+- {id: t12, kind: 時間帯, task: T01, text: 最初の1時間は8人体制で, rules: [{type: staff, task_id: T01, bound: stated, n: 8, start: "09:00", end: "10:00"}]}
+- {id: t13, kind: 時間帯, task: T08, text: 12時から13時は人が来ないので最低8人でよい, rules: [{type: staff, task_id: T08, bound: min, n: 8, start: "12:00", end: "13:00"}]}
+- {id: t14, kind: 時間帯, task: T18, text: "10:00〜14:00は2人、14:00〜は4人",
+   rules: [{type: staff, task_id: T18, bound: stated, n: 2, start: "10:00", end: "14:00"},
+           {type: staff, task_id: T18, bound: stated, n: 4, start: "14:00"}]}
+- {id: t15, kind: 時間帯, task: T04, text: 夕方は少なめでいい, ask: true}
+- {id: t16, kind: 時間帯, task: T02, text: 正午までは総務局だけで、午後は他局が入ってもよい,
+   rules: [{type: member, task_id: T02, who: ["bureau:総務局"], bound: all, end: "12:00"}], note: レベル3の業務の制限をゆるめる話でもあるので、聞いてもよい,
+   also: [{rules: [{type: member, task_id: T02, who: ["bureau:総務局"], bound: all, end: "12:00"}], ask: true}]}
+# ---- 局
+- {id: t17, kind: 局, task: T08, text: 他局員は2人まで, rules: [{type: member, task_id: T08, who: ["bureau:他局"], bound: max, n: 2}]}
+- {id: t18, kind: 局, task: T05, text: "他局員：3人できれば全員部門員で",
+   rules: [{type: member, task_id: T05, who: ["bureau:他局"], bound: stated, n: 3}, {type: member, task_id: T05, who: ["dept:縁日部門"], bound: all, strength: soft}],
+   also: [{rules: [{type: member, task_id: T05, who: ["bureau:他局"], bound: stated, n: 3}, {type: member, task_id: T05, who: ["dept:縁日部門"], bound: all, strength: soft}], ask: true},
+          {ask: true}], note: 2つの希望が両立しないので、聞いてもよい}
+- {id: t19, kind: 局, task: T09, text: 情報局から2人借りたい, rules: [{type: member, task_id: T09, who: ["bureau:情報局"], bound: stated, n: 2, strength: soft}],
+   also: [{rules: [{type: member, task_id: T09, who: ["bureau:情報局"], bound: stated, n: 2}]}]}
+- {id: t20, kind: 局, task: T16, text: 他局の人だけでお願いします, rules: [{type: member, task_id: T16, who: ["bureau:他局"], bound: all}]}
+- {id: t21, kind: 局, task: T10, text: 企画局以外NG, rules: [{type: member, task_id: T10, who: ["bureau:企画局"], bound: all}],
+   also: [{rules: [{type: member, task_id: T10, who: ["bureau:他局"], bound: none}]}]}
+- {id: t22, kind: 局, task: T18, text: 制作局と財務局は忙しいので入れないで, rules: [{type: member, task_id: T18, who: ["bureau:制作局", "bureau:財務局"], bound: none}]}
+- {id: t23, kind: 局, task: T08, text: "企画局員5人以上、他局9人以上",
+   rules: [{type: member, task_id: T08, who: ["bureau:企画局"], bound: min, n: 5}, {type: member, task_id: T08, who: ["bureau:他局"], bound: min, n: 9}]}
+- {id: t24, kind: 局, text: 装飾の見回りは制作局がやります。写真は誰でもいいです, rules: [{type: member, task_id: T11, who: ["bureau:制作局"], bound: all}]}
+- {id: t25, kind: 局, task: T04, text: うちの局の人が最低2人はいてほしい, rules: [{type: member, task_id: T04, who: ["bureau:渉外局"], bound: min, n: 2, strength: soft}]}
+- {id: t26, kind: 局, task: T13, text: 渉外だよね？, ask: true, note: 担当局(財務局)が合っているかを聞いている}
+# ---- 部門・資格・学年・役職
+- {id: t27, kind: 属性, task: T05, text: 縁日部門員, rules: [{type: member, task_id: T05, who: ["dept:縁日部門"], bound: all}],
+   also: [{rules: [{type: member, task_id: T05, who: ["dept:縁日部門"], bound: all}], ask: true}], note: 部門名だけなら、その部門の人でやると読む}
+- {id: t28, kind: 属性, task: T17, text: ゲスト部門員が2人以上いること, rules: [{type: member, task_id: T17, who: ["dept:ゲスト部門"], bound: min, n: 2}]}
+- {id: t29, kind: 属性, task: T13, text: 1人は車持ち必須, rules: [{type: member, task_id: T13, who: [car], bound: min, n: 1}]}
+- {id: t30, kind: 属性, task: T13, text: 準中型の免許がある人を必ず入れてください, rules: [{type: member, task_id: T13, who: [license], bound: min, n: 1}]}
+- {id: t31, kind: 属性, task: T14, text: 検便を出していない人は入れない, rules: [{type: member, task_id: T14, who: [health_check], bound: all}]}
+- {id: t32, kind: 属性, task: T12, text: テント立てれる人, rules: [{type: member, task_id: T12, who: [tent], bound: all}],
+   also: [{rules: [{type: member, task_id: T12, who: [tent], bound: min, n: 1}]}, {rules: [{type: member, task_id: T12, who: [tent], bound: all}], ask: true}]}
+- {id: t33, kind: 属性, task: T18, text: M1M2に任せたい, rules: [{type: member, task_id: T18, who: ["grade:M1", "grade:M2"], bound: all, strength: soft}],
+   also: [{rules: [{type: member, task_id: T18, who: ["grade:M1", "grade:M2"], bound: all}]}]}
+- {id: t34, kind: 属性, task: T10, text: 重いので男性を4人以上, rules: [{type: member, task_id: T10, who: ["gender:男性"], bound: min, n: 4}]}
+- {id: t35, kind: 属性, task: T02, text: 新入生は不可, rules: [{type: member, task_id: T02, who: [rookie], bound: none}]}
+- {id: t36, kind: 属性, task: T17, text: 委員長、渉外局長、部門長, cannot: true, note: 局長のうち渉外局の人だけ、とは書けない,
+   rules: [], also: [{rules: [{type: member, task_id: T17, who: ["role:委員長", "role:局長", "role:部門長"], bound: all}], cannot: true},
+                     {ask: true}]}
+- {id: t37, kind: 属性, task: T09, text: 司会ができる人がいないと成り立たない, cannot: true}
+- {id: t38, kind: 属性, task: T08, text: お化け屋敷部門か縁日部門から3人, rules: [{type: member, task_id: T08, who: ["dept:お化け屋敷部門", "dept:縁日部門"], bound: stated, n: 3}]}
+# ---- 特定の人
+- {id: t39, kind: 人, task: T04, text: "〔P06〕、〔P07〕", rules: [{type: person, task_id: T04, people: [P06, P07], bound: all}]}
+- {id: t40, kind: 人, task: T04, text: 〔P06〕+more, rules: [{type: person, task_id: T04, people: [P06], bound: all}]}
+- {id: t41, kind: 人, task: T02, text: 〔P02〕を全時間必ず入れてください, rules: [{type: person, task_id: T02, people: [P02], bound: all}]}
+- {id: t42, kind: 人, task: T02, text: "〔P01〕，〔P08〕，〔P09〕の少なくとも1人を必ず入れてください", rules: [{type: person, task_id: T02, people: [P01, P08, P09], bound: any}]}
+- {id: t43, kind: 人, task: T01, text: "開場の9時〜10時は〔P01〕、その他の時間帯は〔P02〕を必ず入れる",
+   rules: [{type: person, task_id: T01, people: [P01], bound: all, start: "09:00", end: "10:00"},
+           {type: person, task_id: T01, people: [P02], bound: all, start: "10:00"}]}
+- {id: t44, kind: 人, text: 〔P12〕は20時以降入れないでください, rules: [{type: person, people: [P12], bound: none, start: "20:00"}]}
+- {id: t45, kind: 人, text: 〔P04〕はごみ回収から外してほしい, rules: [{type: person, task_id: T18, people: [P04], bound: none, strength: soft}],
+   also: [{rules: [{type: person, task_id: T18, people: [P04], bound: none}]}], note: 「外して」という依頼なので、必ずと読んでもよい}
+- {id: t46, kind: 人, text: 〔P03〕と〔P04〕は同じ業務に入れないで, cannot: true, note: 2人の組み合わせは書けない。2人とも外す、と読まない}
+- {id: t47, kind: 人, task: T15, text: 〔P08〕は他の業務がない時間は必ず入れて, cannot: true, note: いつでも入れる、と読むと強すぎる,
+   also: [{rules: [{type: person, task_id: T15, people: [P08], bound: all, strength: soft}], cannot: true}]}
+- {id: t48, kind: 人, task: T17, text: "〔P07〕、たかちゃん、のんの3人で",
+   rules: [{type: person, task_id: T17, people: [P07], bound: all}, {type: staff, task_id: T17, bound: stated, n: 3}], ask: true, note: 2人はあだ名で、誰か分からない,
+   also: [{rules: [{type: person, task_id: T17, people: [P07], bound: all}, {type: staff, task_id: T17, bound: exact, n: 3}], ask: true},
+          {rules: [{type: person, task_id: T17, people: [P07], bound: all}], ask: true}]}
+- {id: t49, kind: 人, task: T11, text: お前しかおらん, ask: true}
+- {id: t50, kind: 人, task: T08, text: 演者は全員参加してほしい, ask: true, note: 演者が誰か分からない, also: [{cannot: true}]}
+# ---- 全体
+- {id: t51, kind: 全体, text: 30分休憩を1日に3回は入れること, rules: [{type: break, minutes: 30, times: 3}]}
+- {id: t52, kind: 全体, text: 3時間以上ぶっ通しで働くのは禁止, rules: [{type: continuous, max_minutes: 180}], note: 「以上」なので厳密には3時間ちょうども不可だが、180分でも165分でもよい,
+   also: [{rules: [{type: continuous, max_minutes: 165}]}]}
+- {id: t53, kind: 全体, text: 1つの仕事には最低でも1時間半は続けて入ってほしい, rules: [{type: stint, min_minutes: 90}]}
+- {id: t54, kind: 全体, text: 昼ごはんは1人1時間, rules: [{type: meal, task_id: T19, minutes: 60}]}
+- {id: t55, kind: 全体, text: 休憩はちゃんと取らせてください, ask: true, note: 長さも回数も分からない}
+- {id: t56, kind: 全体, text: 朝早くから入っている人は早めに帰してあげてほしい, cannot: true, also: [{ask: true}, {cannot: true, ask: true}]}
+- {id: t57, kind: 全体, text: 連続勤務は最大5時間。休憩は1時間を1回でよい, rules: [{type: continuous, max_minutes: 300}, {type: break, minutes: 60, times: 1}]}
+# ---- 表せない
+- {id: t58, kind: 表せない, task: T11, text: 1時間ごとに2人ずつ交代, cannot: true,
+   also: [{rules: [{type: staff, task_id: T11, bound: stated, n: 2}], cannot: true}]}
+- {id: t59, kind: 表せない, task: T07, text: 音響機器の設営が終わってから始める, cannot: true}
+- {id: t60, kind: 表せない, text: 受付に入った人はそのまま企業ブース案内に回ってもらう, cannot: true}
+- {id: t61, kind: 表せない, task: T09, text: "6人が解答者、残りはスタッフ。スタッフは最低4人", cannot: true, note: 1つの業務の中の役割は書けない。最低4人を業務の人数と読まない,
+   also: [{rules: [{type: staff, task_id: T09, bound: min, n: 10}], cannot: true}, {rules: [{type: staff, task_id: T09, bound: min, n: 10}]}]}
+- {id: t62, kind: 表せない, task: T01, text: 各局から1人ずつ出してください, cannot: true, note: 局ごとに1人以上、と書いてもよい,
+   also: [{rules: [{type: member, task_id: T01, who: ["bureau:総務局"], bound: stated, n: 1}, {type: member, task_id: T01, who: ["bureau:企画局"], bound: stated, n: 1},
+                   {type: member, task_id: T01, who: ["bureau:渉外局"], bound: stated, n: 1}, {type: member, task_id: T01, who: ["bureau:情報局"], bound: stated, n: 1},
+                   {type: member, task_id: T01, who: ["bureau:制作局"], bound: stated, n: 1}, {type: member, task_id: T01, who: ["bureau:財務局"], bound: stated, n: 1}]}]}
+# ---- ルールではない
+- {id: t63, kind: ルールでない, task: T17, text: 201と205に配置, note: 場所の話,
+   also: [{cannot: true}]}
+- {id: t64, kind: ルールでない, task: T06, text: 予定は未定。2時間で終わるかどうか…, also: [{ask: true}]}
+- {id: t65, kind: ルールでない, task: T18, text: 軍手は3組用意してあります, note: 3は人数ではない}
+- {id: t66, kind: ルールでない, task: T14, text: 弁当は250個届く予定, note: 250は人数ではない}
+- {id: t67, kind: ルールでない, task: T04, text: 去年は5人でした, note: 去年の話で、今年の決まりではない, also: [{ask: true}]}
+- {id: t68, kind: ルールでない, task: T03, text: 雨でも実施します}
+- {id: t69, kind: ルールでない, task: T10, text: 詳細は〔P05〕まで連絡ください, note: 連絡先で、業務に入れる人ではない}
+# ---- 矛盾・あいまい
+- {id: t70, kind: あいまい, task: T14, text: 最低6人、最大4人, ask: true, note: 食い違っている。そのまま条件にしない}
+- {id: t71, kind: あいまい, text: 設営は多めに人を入れてください, ask: true, note: どの設営か、何人かが分からない}
+- {id: t72, kind: あいまい, text: あの業務は誰でもいいよ, ask: true, also: [{}]}
