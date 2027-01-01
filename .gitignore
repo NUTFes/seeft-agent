@@ -212,3 +212,6 @@ docs/*
 out/
 *.local.json
 *.local.yaml
+
+# macOS
+.DS_Store
